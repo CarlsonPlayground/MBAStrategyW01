@@ -1,0 +1,30 @@
+# Backyard Bucket Trial — Python Dependencies
+# Install with: pip3 install -r requirements.txt
+
+# MQTT communication between Pis
+paho-mqtt==1.6.1
+
+# Web server (master Pi only, but install on all for simplicity)
+flask==3.0.3
+flask-socketio==5.3.6
+eventlet==0.36.1
+
+# Task scheduling (irrigation timer, sync jobs)
+APScheduler==3.10.4
+
+# Sensor libraries
+# Uncomment what you have:
+adafruit-circuitpython-ads1x15==2.2.23   # ADS1115 ADC (soil moisture, ORP, pH)
+adafruit-circuitpython-dht==4.0.4        # DHT22 temperature/humidity
+# mh-z19==0.3.4                          # MH-Z19 CO2 (see sensors/co2_sensor.py — we use serial directly)
+# adafruit-circuitpython-scd30==2.3.7    # SCD30 CO2 (uncomment if using SCD30)
+
+# HTTP requests (for Google Sheets webhook + ntfy alerts)
+requests==2.32.3
+
+# YAML config parsing
+PyYAML==6.0.2
+
+# GPIO control (Raspberry Pi only — skip on dev machine)
+# RPi.GPIO==0.7.1                        # Alternative GPIO library
+gpiozero==2.0.1
