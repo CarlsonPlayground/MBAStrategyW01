@@ -1,219 +1,412 @@
-/* ── Backyard Bucket Trial — Dashboard JS ──────────────────── */
+/* ═══════════════════════════════════════════════════════════════
+   Backyard Bucket Trial — Dashboard
+   ═══════════════════════════════════════════════════════════════ */
+
+// ── Sensor configuration ────────────────────────────────────────
+const SENSOR_CFG = {
+  co2:              { label: "CO₂",         unit: "ppm",  icon: "💨", color: "#818cf8", decimals: 0,  min: 300,  max: 2000, hasFill: false, hasPhScale: false },
+  soil_moisture:    { label: "Soil",         unit: "%",    icon: "🌱", color: "#86efac", decimals: 1,  min: 0,    max: 100,  hasFill: true,  hasPhScale: false },
+  temperature:      { label: "Temperature",  unit: "°C",   icon: "🌡", color: "#fbbf24", decimals: 1,  min: 0,    max: 60,   hasFill: false, hasPhScale: false },
+  humidity:         { label: "Humidity",     unit: "%",    icon: "💧", color: "#38bdf8", decimals: 1,  min: 0,    max: 100,  hasFill: true,  hasPhScale: false },
+  water_quality_orp:{ label: "ORP/Chlorine", unit: "mV",   icon: "⚗",  color: "#e879f9", decimals: 0,  min: 0,    max: 1000, hasFill: false, hasPhScale: false },
+  ph:               { label: "pH",           unit: "pH",   icon: "🧪", color: "#2dd4bf", decimals: 2,  min: 0,    max: 14,   hasFill: false, hasPhScale: true  },
+};
 
 const BUCKET_IDS    = ["bucket1", "bucket2", "bucket3"];
 const BUCKET_LABELS = { bucket1: "Bucket 1", bucket2: "Bucket 2", bucket3: "Bucket 3" };
-const BUCKET_COLORS = { bucket1: "#4ade80", bucket2: "#60a5fa", bucket3: "#fb923c" };
+const BUCKET_COLORS = { bucket1: "#34d399",  bucket2: "#60a5fa",  bucket3: "#f97316"  };
 
-// Sensor display configuration: unit, normal range, label
-const SENSOR_META = {
-  co2:              { label: "CO₂",           unit: "ppm",  min: 300,  max: 2000, decimals: 0 },
-  soil_moisture:    { label: "Soil Moisture",  unit: "%",    min: 0,    max: 100,  decimals: 1 },
-  temperature:      { label: "Temperature",    unit: "°C",   min: -10,  max: 50,   decimals: 1 },
-  humidity:         { label: "Humidity",       unit: "%",    min: 0,    max: 100,  decimals: 1 },
-  water_quality_orp:{ label: "ORP (Chlorine)", unit: "mV",   min: 0,    max: 1000, decimals: 0 },
-  ph:               { label: "pH",             unit: "pH",   min: 0,    max: 14,   decimals: 2 },
-};
-
-// State
+// ── State ───────────────────────────────────────────────────────
 const state = {
-  piStatus: {},           // bucket_id → {online, node_name, sensors, ...}
-  latestReadings: {},     // bucket_id → {sensor_type → reading}
-  pumpRunning: false,
+  piStatus:   {},   // bucket_id → {online, node_name, ...}
+  latest:     {},   // bucket_id → {sensor_type → reading}
+  sparkBufs:  {},   // bucket_id → {sensor_type → number[]}
+  alertSettings: { co2_high_ppm: 2000, soil_moisture_low_percent: 20, temperature_high_c: 40 },
 };
 
-// ── Socket.IO ──────────────────────────────────────────────
+function pushSpark(bucketId, sensorType, value) {
+  if (!state.sparkBufs[bucketId])              state.sparkBufs[bucketId] = {};
+  if (!state.sparkBufs[bucketId][sensorType])  state.sparkBufs[bucketId][sensorType] = [];
+  const buf = state.sparkBufs[bucketId][sensorType];
+  buf.push(parseFloat(value));
+  if (buf.length > 40) buf.shift();
+}
+
+// ── Socket.IO ───────────────────────────────────────────────────
 const socket = io();
 
 socket.on("connect", () => {
-  document.getElementById("connection-badge").textContent = "Live";
-  document.getElementById("connection-badge").className =
-    "px-2 py-1 rounded bg-green-800 text-green-200";
+  document.getElementById("connection-badge").textContent = "● Live";
+  document.getElementById("connection-badge").className = "conn-badge conn-live";
   loadLatestReadings();
   loadSettings();
 });
 
 socket.on("disconnect", () => {
-  document.getElementById("connection-badge").textContent = "Disconnected";
-  document.getElementById("connection-badge").className =
-    "px-2 py-1 rounded bg-red-800 text-red-200";
+  document.getElementById("connection-badge").textContent = "✕ Disconnected";
+  document.getElementById("connection-badge").className = "conn-badge conn-lost";
 });
 
 socket.on("sensor_reading", (data) => {
-  const bid = data.bucket_id;
-  const st  = data.sensor_type;
-  if (!state.latestReadings[bid]) state.latestReadings[bid] = {};
-  state.latestReadings[bid][st] = data;
-  updateSensorCard(bid, st, data);
-  document.getElementById("last-update-time").textContent =
-    "Updated " + new Date().toLocaleTimeString();
+  if (!data.bucket_id || !data.sensor_type) return;
+  if (!state.latest[data.bucket_id]) state.latest[data.bucket_id] = {};
+  state.latest[data.bucket_id][data.sensor_type] = data;
+
+  if (!data.error && data.value != null) pushSpark(data.bucket_id, data.sensor_type, data.value);
+
+  updateSensorCard(data.bucket_id, data.sensor_type);
+  updateDeltaBadges(data.sensor_type);
+
+  const now = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  document.getElementById("last-update-time").textContent = now;
 });
 
 socket.on("pi_status", (data) => {
   const bid = data.bucket_id;
   state.piStatus[bid] = data;
-  updateBucketHeader(bid, data);
-  if (!data.online) {
-    toast(`${BUCKET_LABELS[bid] || bid} Pi is OFFLINE`, "warning");
-  }
+  updatePiStatusUI(bid, data.online, data.node_name, data.pump_running);
+  if (!data.online) toast(`${BUCKET_LABELS[bid] || bid} Pi appears OFFLINE`, "warning");
 });
 
 socket.on("pump_event", (data) => {
-  const status = data.status || "";
-  if (status === "all_started" || status === "running") {
-    document.getElementById("pump-status").innerHTML =
-      '<span class="pump-running">● Pumps running…</span>';
-    state.pumpRunning = true;
-  } else if (status === "stopped") {
-    document.getElementById("pump-status").textContent = "Pumps idle";
-    state.pumpRunning = false;
+  const running = data.status === "all_started" || data.status === "running";
+  const stopped = data.status === "stopped";
+  const el = document.getElementById("pump-status-bar");
+  const dot = document.querySelector(".pump-dot");
+
+  if (running) {
+    el.innerHTML = '<span style="color:#4ade80;animation:pump-pulse 1s infinite">● Pumps running…</span>';
+    if (dot) { dot.classList.add("running"); }
+    document.getElementById("strip-pump-label").textContent = "Pumps running";
+  } else if (stopped) {
+    el.textContent = "";
+    if (dot) dot.classList.remove("running");
+    document.getElementById("strip-pump-label").textContent = "Pumps idle";
   }
+  // Update all bucket pump indicators
+  BUCKET_IDS.forEach(bid => {
+    const ind = document.getElementById(`pump-ind-${bid}`);
+    if (ind) {
+      ind.textContent = running ? "● Pump running" : "";
+      ind.className = `bucket-pump-indicator ${running ? "running" : ""}`;
+    }
+  });
 });
 
-// ── Build initial bucket grid ───────────────────────────────
+// ── Build bucket grid ───────────────────────────────────────────
 function buildBucketGrid() {
   const grid = document.getElementById("bucket-grid");
   grid.innerHTML = "";
   BUCKET_IDS.forEach(bid => {
     const col = document.createElement("div");
-    col.className = "bg-gray-900 border border-gray-700 rounded-xl overflow-hidden";
+    col.className = "bucket-col";
+    col.id = `col-${bid}`;
+    col.style.setProperty("--accent", BUCKET_COLORS[bid]);
     col.innerHTML = `
-      <div id="header-${bid}" class="p-3 border-b border-gray-700 flex items-center justify-between"
-           style="border-left: 4px solid ${BUCKET_COLORS[bid]}">
-        <span class="font-bold" style="color:${BUCKET_COLORS[bid]}">${BUCKET_LABELS[bid]}</span>
-        <span id="status-${bid}" class="status-badge waiting">Waiting</span>
+      <div class="bucket-header" style="--accent:${BUCKET_COLORS[bid]}">
+        <div class="bucket-header-left">
+          <div class="bucket-name">${BUCKET_LABELS[bid]}</div>
+          <div class="bucket-subname" id="subname-${bid}">Waiting for Pi…</div>
+        </div>
+        <div class="bucket-header-right">
+          <span id="status-badge-${bid}" class="bucket-status-badge badge-waiting">Waiting</span>
+          <span id="pump-ind-${bid}" class="bucket-pump-indicator"></span>
+        </div>
       </div>
-      <div id="sensors-${bid}" class="p-3 grid grid-cols-2 gap-2">
-        <p class="col-span-2 text-gray-600 text-sm text-center py-4">Waiting for data…</p>
+      <div class="sensor-cards-grid" id="cards-${bid}">
+        <div style="color:#4b5563;font-size:0.78rem;text-align:center;padding:24px 0">
+          Waiting for data from this Pi…
+        </div>
       </div>
-      <div id="pump-indicator-${bid}" class="px-3 pb-3 text-xs text-gray-600"></div>
     `;
     grid.appendChild(col);
   });
 }
 
-function updateBucketHeader(bid, data) {
-  const badge = document.getElementById(`status-${bid}`);
-  if (!badge) return;
-  if (data.online) {
-    badge.textContent = "Online";
-    badge.className = "status-badge online";
-  } else {
-    badge.textContent = "Offline";
-    badge.className = "status-badge offline";
+// ── Pi status UI update ─────────────────────────────────────────
+function updatePiStatusUI(bid, online, nodeName, pumpRunning) {
+  const badge  = document.getElementById(`status-badge-${bid}`);
+  const strip  = document.getElementById(`strip-${bid}`);
+  const subname = document.getElementById(`subname-${bid}`);
+
+  if (badge) {
+    badge.textContent = online ? "Online" : "Offline";
+    badge.className   = `bucket-status-badge ${online ? "badge-online" : "badge-offline"}`;
   }
-  const ind = document.getElementById(`pump-indicator-${bid}`);
-  if (ind) {
-    ind.textContent = data.pump_running ? "● Pump running" : "";
-    ind.className = data.pump_running
-      ? "px-3 pb-3 text-xs pump-running"
-      : "px-3 pb-3 text-xs text-gray-600";
+  if (subname && nodeName) subname.textContent = nodeName;
+
+  if (strip) {
+    const dot = strip.querySelector(".dot");
+    if (dot) {
+      dot.className = `dot ${online ? "dot-online" : "dot-offline"}`;
+    }
+    strip.className = `pi-indicator ${online ? "online" : "offline"}`;
   }
 }
 
-function updateSensorCard(bid, sensorType, data) {
-  const container = document.getElementById(`sensors-${bid}`);
-  if (!container) return;
+// ── Sensor card ─────────────────────────────────────────────────
+function updateSensorCard(bucketId, sensorType) {
+  const reading = state.latest[bucketId]?.[sensorType];
+  if (!reading) return;
 
-  // Remove "waiting" placeholder
-  const placeholder = container.querySelector("p");
+  const cardId  = `card-${bucketId}-${sensorType}`;
+  let card = document.getElementById(cardId);
+
+  // First time: clear the placeholder and create card
+  const container = document.getElementById(`cards-${bucketId}`);
+  if (!container) return;
+  const placeholder = container.querySelector("div:not(.sensor-card)");
   if (placeholder) placeholder.remove();
 
-  const cardId = `card-${bid}-${sensorType}`;
-  let card = document.getElementById(cardId);
   if (!card) {
     card = document.createElement("div");
     card.id = cardId;
-    card.className = "sensor-card";
+    card.dataset.bucket = bucketId;
+    card.dataset.sensor = sensorType;
     container.appendChild(card);
   }
 
-  const meta = SENSOR_META[sensorType] || { label: sensorType, unit: "", decimals: 2 };
-  const isError = !!data.error;
-  const value   = isError ? "ERR" : formatValue(data.value, meta.decimals);
-  const isAlert = !isError && isOutOfRange(data.value, sensorType);
+  const cfg     = SENSOR_CFG[sensorType] || { label: sensorType, unit: "", icon: "📡", color: "#6b7280", decimals: 2, hasFill: false, hasPhScale: false };
+  const isError = !!reading.error;
+  const value   = isError ? null : parseFloat(reading.value);
+  const status  = isError ? "error" : getStatus(value, sensorType);
+  const trend   = getTrend(state.sparkBufs[bucketId]?.[sensorType] || []);
+  const age     = getAge(reading.timestamp);
+  const spark   = buildSparkline(state.sparkBufs[bucketId]?.[sensorType] || [], cfg.color);
 
-  card.className = `sensor-card ${isError ? "error" : isAlert ? "alert" : ""}`;
+  let visualEl = "";
+  if (!isError && value != null) {
+    if (cfg.hasPhScale) {
+      const pct = (value / 14) * 100;
+      visualEl = `<div class="ph-scale-wrap"><div class="ph-cursor" style="left:${pct.toFixed(1)}%"></div></div>`;
+    } else if (cfg.hasFill) {
+      const pct = Math.max(0, Math.min(100, ((value - cfg.min) / (cfg.max - cfg.min)) * 100));
+      const fillColor = getFillColor(value, sensorType);
+      visualEl = `<div class="fill-bar-wrap"><div class="fill-bar-track" style="width:${pct.toFixed(1)}%;--fill-color:${fillColor};--fill-color2:${fillColor}cc"></div></div>`;
+    }
+  }
+
+  const valueDisplay = isError
+    ? `<span class="value-number value-error">ERR</span><span class="value-unit">${reading.error?.slice(0,28) || "sensor error"}</span>`
+    : `<span class="value-number" style="color:${getValueColor(value, sensorType)}">${value.toFixed(cfg.decimals)}</span><span class="value-unit">${cfg.unit}</span>`;
+
+  const trendBadge = trend === "up"
+    ? `<span class="trend-badge trend-up">↑</span>`
+    : trend === "down"
+    ? `<span class="trend-badge trend-down">↓</span>`
+    : `<span class="trend-badge trend-stable">—</span>`;
+
+  card.className = `sensor-card ${status === "warn" ? "warn" : status === "alert" ? "alert" : ""}`;
+  card.style.setProperty("--accent", cfg.color);
   card.innerHTML = `
-    <div class="label">${meta.label}</div>
-    <div class="value" style="color:${isError ? '#ef4444' : isAlert ? '#f59e0b' : '#f9fafb'}">${value}</div>
-    <div class="unit">${isError ? data.error : meta.unit}</div>
+    <div class="card-top-row">
+      <span class="sensor-icon">${cfg.icon}</span>
+      <span class="sensor-label">${cfg.label}</span>
+      ${trendBadge}
+      <span class="age-badge">${age}</span>
+    </div>
+    <div class="card-value-row">${valueDisplay}</div>
+    <div class="delta-badge" id="delta-${bucketId}-${sensorType}"></div>
+    ${visualEl}
+    <div class="sparkline-wrap">${spark}</div>
   `;
+
+  // Flash animation on update
+  card.classList.add("flash");
+  setTimeout(() => card.classList.remove("flash"), 400);
 }
 
-function formatValue(v, decimals) {
-  if (v === null || v === undefined) return "—";
-  return parseFloat(v).toFixed(decimals ?? 2);
+// ── Delta badges (vs average of all 3 buckets) ─────────────────
+function updateDeltaBadges(sensorType) {
+  // Collect the current value for each bucket
+  const vals = BUCKET_IDS.map(bid => {
+    const r = state.latest[bid]?.[sensorType];
+    return r && !r.error ? parseFloat(r.value) : null;
+  }).filter(v => v !== null);
+
+  if (vals.length < 2) return;
+  const avg = vals.reduce((a,b) => a+b, 0) / vals.length;
+  const cfg = SENSOR_CFG[sensorType];
+
+  BUCKET_IDS.forEach(bid => {
+    const el = document.getElementById(`delta-${bid}-${sensorType}`);
+    if (!el) return;
+    const r = state.latest[bid]?.[sensorType];
+    if (!r || r.error) return;
+    const v    = parseFloat(r.value);
+    const diff = v - avg;
+    const pct  = avg !== 0 ? (Math.abs(diff) / Math.abs(avg)) * 100 : 0;
+
+    if (pct < 1) {
+      el.textContent = "≈ avg";
+      el.className = "delta-badge";
+    } else {
+      const sign  = diff > 0 ? "+" : "";
+      el.textContent = `${sign}${diff.toFixed(cfg?.decimals ?? 1)} vs avg`;
+      el.className   = `delta-badge ${diff > 0 ? "delta-above" : "delta-below"}`;
+    }
+  });
 }
 
-function isOutOfRange(value, sensorType) {
-  // Pulled from user-editable alert thresholds stored in settings
-  const alertSettings = window._alertSettings || {};
-  const v = parseFloat(value);
-  if (sensorType === "co2")           return v > (alertSettings.co2_high_ppm ?? 2000);
-  if (sensorType === "soil_moisture") return v < (alertSettings.soil_moisture_low_percent ?? 20);
-  if (sensorType === "temperature")   return v > (alertSettings.temperature_high_c ?? 40);
-  return false;
+// ── Helpers ─────────────────────────────────────────────────────
+function getStatus(value, sensorType) {
+  if (value === null) return "error";
+  const a = state.alertSettings;
+  if (sensorType === "co2"          && value > a.co2_high_ppm)              return "alert";
+  if (sensorType === "soil_moisture" && value < a.soil_moisture_low_percent) return "warn";
+  if (sensorType === "temperature"   && value > a.temperature_high_c)        return "alert";
+  return "ok";
 }
 
-// ── Load latest readings from REST API ─────────────────────
+function getValueColor(value, sensorType) {
+  const s = getStatus(value, sensorType);
+  return s === "alert" ? "#f87171" : s === "warn" ? "#fbbf24" : "#f8fafc";
+}
+
+function getFillColor(value, sensorType) {
+  const s = getStatus(value, sensorType);
+  if (s === "alert") return "#ef4444";
+  if (s === "warn")  return "#f59e0b";
+  // For soil moisture: blue → green based on how wet
+  if (sensorType === "soil_moisture") {
+    const pct = Math.max(0, Math.min(100, value));
+    return pct > 60 ? "#38bdf8" : pct > 30 ? "#86efac" : "#f59e0b";
+  }
+  return "#22c55e";
+}
+
+function getTrend(values) {
+  if (!values || values.length < 4) return "stable";
+  const recent = values.slice(-3);
+  const older  = values.slice(-6, -3);
+  if (older.length < 2) return "stable";
+  const recentAvg = recent.reduce((a,b) => a+b, 0) / recent.length;
+  const olderAvg  = older.reduce((a,b) => a+b, 0) / older.length;
+  const pctChange = Math.abs(recentAvg - olderAvg) / (Math.abs(olderAvg) || 1);
+  if (pctChange < 0.015) return "stable";
+  return recentAvg > olderAvg ? "up" : "down";
+}
+
+function getAge(ts) {
+  if (!ts) return "";
+  const secs = Math.floor((Date.now() - new Date(ts).getTime()) / 1000);
+  if (secs < 5)    return "just now";
+  if (secs < 60)   return `${secs}s ago`;
+  if (secs < 3600) return `${Math.floor(secs/60)}m ago`;
+  return `${Math.floor(secs/3600)}h ago`;
+}
+
+// ── SVG Sparkline ───────────────────────────────────────────────
+function buildSparkline(values, color) {
+  const clean = (values || []).filter(v => v != null && !isNaN(v));
+  if (clean.length < 3) {
+    return `<svg width="100%" height="28"><line x1="0" y1="14" x2="100%" y2="14" stroke="${color}" stroke-width="1" stroke-dasharray="3,3" stroke-opacity="0.3"/></svg>`;
+  }
+  const W = 200, H = 28, PAD = 3;
+  const min = Math.min(...clean);
+  const max = Math.max(...clean);
+  const range = max - min || 1;
+  const uw = W - PAD * 2, uh = H - PAD * 2;
+
+  const pts = clean.map((v, i) => {
+    const x = (i / (clean.length - 1)) * uw + PAD;
+    const y = uh - ((v - min) / range) * uh + PAD;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+
+  const [lx, ly] = pts[pts.length - 1].split(",");
+  const areaClose = `${(PAD + uw).toFixed(1)},${(PAD + uh).toFixed(1)} ${PAD},${(PAD + uh).toFixed(1)}`;
+
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+    <polygon points="${pts.join(" ")} ${areaClose}" fill="${color}" fill-opacity="0.1"/>
+    <polyline points="${pts.join(" ")}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="${lx}" cy="${ly}" r="2.5" fill="${color}"/>
+  </svg>`;
+}
+
+// ── Load latest from REST API ───────────────────────────────────
 async function loadLatestReadings() {
-  const res  = await fetch("/api/latest");
-  const rows = await res.json();
-  rows.forEach(r => {
-    if (!state.latestReadings[r.bucket_id]) state.latestReadings[r.bucket_id] = {};
-    state.latestReadings[r.bucket_id][r.sensor_type] = r;
-    updateSensorCard(r.bucket_id, r.sensor_type, r);
-  });
-  // Load Pi statuses too
-  const sres = await fetch("/api/status");
-  const statuses = await sres.json();
-  Object.entries(statuses).forEach(([bid, s]) => {
-    state.piStatus[bid] = s;
-    updateBucketHeader(bid, { ...s, bucket_id: bid });
-  });
+  try {
+    const [latestRes, statusRes] = await Promise.all([
+      fetch("/api/latest"),
+      fetch("/api/status"),
+    ]);
+    const rows     = await latestRes.json();
+    const statuses = await statusRes.json();
+
+    rows.forEach(r => {
+      if (!state.latest[r.bucket_id]) state.latest[r.bucket_id] = {};
+      state.latest[r.bucket_id][r.sensor_type] = r;
+      if (!r.error && r.value != null) pushSpark(r.bucket_id, r.sensor_type, r.value);
+      updateSensorCard(r.bucket_id, r.sensor_type);
+    });
+
+    // Load sparkline history (last 2h)
+    for (const bid of BUCKET_IDS) {
+      const res = await fetch(`/api/readings?bucket=${bid}&hours=2&limit=500`);
+      const history = await res.json();
+      // Process in chronological order (API returns newest first)
+      [...history].reverse().forEach(r => {
+        if (!r.error && r.value != null) pushSpark(r.bucket_id, r.sensor_type, r.value);
+      });
+      // Re-render all cards for this bucket after loading history
+      Object.keys(state.latest[bid] || {}).forEach(st => updateSensorCard(bid, st));
+    }
+
+    Object.entries(statuses).forEach(([bid, s]) => {
+      state.piStatus[bid] = s;
+      updatePiStatusUI(bid, s.online, null, false);
+    });
+
+    // Update delta badges for each known sensor type
+    const allSensors = new Set(rows.map(r => r.sensor_type));
+    allSensors.forEach(st => updateDeltaBadges(st));
+
+  } catch (e) {
+    console.error("Failed to load initial data:", e);
+  }
 }
 
-// ── Pump control ────────────────────────────────────────────
+// ── Pump control ────────────────────────────────────────────────
 async function triggerPumps() {
   const duration = parseInt(document.getElementById("pump-duration").value) || 30;
   if (!confirm(`Irrigate all 3 buckets for ${duration} seconds?`)) return;
-  const res = await fetch("/api/pump/trigger", {
+  const res  = await fetch("/api/pump/trigger", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ duration_seconds: duration }),
   });
   const data = await res.json();
-  if (data.status === "ok") {
-    toast(`Pumps started for ${duration}s`, "success");
-  } else {
-    toast("Pump command failed", "error");
-  }
+  toast(data.status === "ok" ? `▶ Pumps started for ${duration}s` : "Pump command failed", data.status === "ok" ? "success" : "error");
 }
 
 async function stopPumps() {
   await fetch("/api/pump/stop", { method: "POST" });
-  toast("Emergency stop sent", "warning");
+  toast("■ Emergency stop sent", "warning");
 }
 
-// ── Sampling interval ───────────────────────────────────────
+// ── Interval control ────────────────────────────────────────────
 async function setInterval_() {
   const seconds = parseInt(document.getElementById("interval-input").value) || 60;
-  const res = await fetch("/api/interval", {
+  const res  = await fetch("/api/interval", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ interval_seconds: seconds }),
   });
   const data = await res.json();
-  toast(`Sampling interval set to ${seconds}s`, data.status === "ok" ? "success" : "error");
+  toast(`Sampling interval → ${seconds}s`, data.status === "ok" ? "success" : "error");
 }
 
-// ── Google Sheets sync ──────────────────────────────────────
+// ── Sheets sync ─────────────────────────────────────────────────
 async function syncSheets() {
-  toast("Syncing to Google Sheets…", "");
+  toast("Syncing to Google Sheets…");
   const res  = await fetch("/api/sync", { method: "POST" });
   const data = await res.json();
   if (data.status === "ok") {
-    toast("Synced to Google Sheets", "success");
+    toast("Synced to Google Sheets ✓", "success");
+    const el = document.getElementById("strip-sync");
+    const te = document.getElementById("strip-sync-time");
+    if (el && te) { el.classList.remove("hidden"); te.textContent = new Date().toLocaleTimeString(); }
   } else if (data.status === "disabled") {
     toast("Add your Sheets URL in Settings first", "warning");
   } else {
@@ -221,31 +414,32 @@ async function syncSheets() {
   }
 }
 
-// ── Settings ────────────────────────────────────────────────
+// ── Settings ────────────────────────────────────────────────────
 async function loadSettings() {
-  const res  = await fetch("/api/settings");
-  const data = await res.json();
-
-  if (data.sheets_webhook_url !== undefined)
-    document.getElementById("setting-sheets-url").value = data.sheets_webhook_url || "";
-  if (data.ntfy_topic !== undefined)
-    document.getElementById("setting-ntfy-topic").value = data.ntfy_topic || "";
-
-  const irr = data.irrigation || {};
-  document.getElementById("setting-irrigation-enabled").checked  = !!irr.enabled;
-  document.getElementById("setting-irrigation-schedule").value   = irr.schedule || "0 7,18 * * *";
-  document.getElementById("setting-irrigation-duration").value   = irr.duration_seconds || 30;
-
-  const alerts = data.alerts || {};
-  document.getElementById("alert-co2-high").value  = alerts.co2_high_ppm ?? 2000;
-  document.getElementById("alert-soil-low").value  = alerts.soil_moisture_low_percent ?? 20;
-  document.getElementById("alert-temp-high").value = alerts.temperature_high_c ?? 40;
-
-  // Cache alert thresholds for in-browser range checks
-  window._alertSettings = alerts;
+  try {
+    const res  = await fetch("/api/settings");
+    const data = await res.json();
+    if (data.sheets_webhook_url !== undefined) document.getElementById("setting-sheets-url").value = data.sheets_webhook_url || "";
+    if (data.ntfy_topic !== undefined)         document.getElementById("setting-ntfy-topic").value  = data.ntfy_topic || "";
+    const irr = data.irrigation || {};
+    document.getElementById("setting-irrigation-enabled").checked = !!irr.enabled;
+    document.getElementById("setting-irrigation-schedule").value  = irr.schedule || "0 7,18 * * *";
+    document.getElementById("setting-irrigation-duration").value  = irr.duration_seconds || 30;
+    const al = data.alerts || {};
+    document.getElementById("alert-co2-high").value  = al.co2_high_ppm ?? 2000;
+    document.getElementById("alert-soil-low").value  = al.soil_moisture_low_percent ?? 20;
+    document.getElementById("alert-temp-high").value = al.temperature_high_c ?? 40;
+    Object.assign(state.alertSettings, al);
+  } catch(e) { /* ignore on first load if DB empty */ }
 }
 
 async function saveSettings() {
+  const alerts = {
+    co2_high_ppm:              parseInt(document.getElementById("alert-co2-high").value)  || 2000,
+    soil_moisture_low_percent: parseInt(document.getElementById("alert-soil-low").value)  || 20,
+    temperature_high_c:        parseInt(document.getElementById("alert-temp-high").value) || 40,
+  };
+  Object.assign(state.alertSettings, alerts);
   const payload = {
     sheets_webhook_url: document.getElementById("setting-sheets-url").value,
     ntfy_topic:         document.getElementById("setting-ntfy-topic").value,
@@ -254,14 +448,8 @@ async function saveSettings() {
       schedule:         document.getElementById("setting-irrigation-schedule").value,
       duration_seconds: parseInt(document.getElementById("setting-irrigation-duration").value) || 30,
     },
-    alerts: {
-      co2_high_ppm:               parseInt(document.getElementById("alert-co2-high").value) || 2000,
-      soil_moisture_low_percent:  parseInt(document.getElementById("alert-soil-low").value) || 20,
-      temperature_high_c:         parseInt(document.getElementById("alert-temp-high").value) || 40,
-    },
+    alerts,
   };
-  window._alertSettings = payload.alerts;
-
   const res  = await fetch("/api/settings", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -269,66 +457,47 @@ async function saveSettings() {
   });
   const data = await res.json();
   const msg  = document.getElementById("settings-status");
-  if (data.status === "ok") {
-    msg.textContent = "Saved!";
-    msg.className = "text-center text-sm text-green-400";
-    toast("Settings saved", "success");
-  } else {
-    msg.textContent = "Save failed";
-    msg.className = "text-center text-sm text-red-400";
-  }
+  msg.textContent = data.status === "ok" ? "✓ Saved!" : "✗ Save failed";
+  msg.style.color = data.status === "ok" ? "#4ade80" : "#f87171";
+  toast(data.status === "ok" ? "Settings saved" : "Save failed", data.status === "ok" ? "success" : "error");
   setTimeout(() => { msg.textContent = ""; }, 3000);
 }
 
-// ── Events tab ──────────────────────────────────────────────
+// ── Events ──────────────────────────────────────────────────────
 async function loadEvents() {
   const res  = await fetch("/api/events");
   const rows = await res.json();
-  const container = document.getElementById("events-list");
-  if (!rows.length) {
-    container.innerHTML = "<p class='p-4 text-gray-500'>No events yet.</p>";
-    return;
-  }
-  container.innerHTML = rows.map(e => `
-    <div class="flex items-start gap-3 px-4 py-2 hover:bg-gray-800 transition">
-      <span class="text-gray-500 shrink-0 w-40 text-xs pt-0.5">${new Date(e.timestamp).toLocaleString()}</span>
-      <span class="px-2 py-0.5 text-xs rounded ${eventBadgeClass(e.event_type)}">${e.event_type}</span>
-      <span class="text-gray-300 text-xs">${e.description || ""}</span>
-      ${e.bucket_id ? `<span class="ml-auto text-xs text-gray-600 shrink-0">${e.bucket_id}</span>` : ""}
+  const el   = document.getElementById("events-list");
+  if (!rows.length) { el.innerHTML = "<p class='text-center text-gray-600 py-8'>No events recorded yet.</p>"; return; }
+  el.innerHTML = rows.map(e => `
+    <div class="event-row">
+      <span class="event-time">${new Date(e.timestamp).toLocaleString([], { month:"short", day:"numeric", hour:"2-digit", minute:"2-digit", second:"2-digit" })}</span>
+      <span class="event-badge ${e.event_type === "alert" ? "event-badge-alert" : e.event_type === "pump" ? "event-badge-pump" : "event-badge-other"}">${e.event_type}</span>
+      <span class="event-desc">${e.description || ""}</span>
+      ${e.bucket_id ? `<span class="event-bucket">${e.bucket_id}</span>` : ""}
     </div>
   `).join("");
 }
 
-function eventBadgeClass(type) {
-  if (type === "alert") return "bg-yellow-900 text-yellow-300";
-  if (type === "pump")  return "bg-blue-900 text-blue-300";
-  return "bg-gray-800 text-gray-400";
-}
-
-// ── Tab navigation ──────────────────────────────────────────
+// ── Tab navigation ───────────────────────────────────────────────
 function showTab(name) {
   ["dashboard", "charts", "settings", "events"].forEach(t => {
     document.getElementById(`tab-${t}`).classList.toggle("hidden", t !== name);
     document.getElementById(`nav-${t}`).classList.toggle("active", t === name);
   });
   if (name === "events") loadEvents();
-  if (name === "charts")  loadChart();
+  if (name === "charts") loadChart();
 }
 
-// ── Toast notifications ─────────────────────────────────────
+// ── Toast ────────────────────────────────────────────────────────
 function toast(msg, type = "") {
-  let container = document.getElementById("toast-container");
-  if (!container) {
-    container = document.createElement("div");
-    container.id = "toast-container";
-    document.body.appendChild(container);
-  }
+  const c = document.getElementById("toast-container");
   const el = document.createElement("div");
   el.className = `toast ${type}`;
   el.textContent = msg;
-  container.appendChild(el);
-  setTimeout(() => el.remove(), 4000);
+  c.appendChild(el);
+  setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity 0.3s"; setTimeout(() => el.remove(), 300); }, 3500);
 }
 
-// ── Init ────────────────────────────────────────────────────
+// ── Init ─────────────────────────────────────────────────────────
 buildBucketGrid();

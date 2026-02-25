@@ -7,185 +7,220 @@
   <link rel="stylesheet" href="/static/css/style.css" />
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-annotation@3.0.1/dist/chartjs-plugin-annotation.min.js"></script>
   <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
 </head>
-<body class="bg-gray-950 text-gray-100 min-h-screen font-mono">
+<body class="min-h-screen">
 
-<!-- ── TOP NAV ──────────────────────────────────────────────── -->
-<header class="bg-gray-900 border-b border-gray-700 px-4 py-3 flex items-center justify-between sticky top-0 z-50">
+<!-- ═══════════════════════ STATUS STRIP ══════════════════════════ -->
+<div id="status-strip" class="status-strip">
+  <div class="flex items-center gap-5 flex-wrap">
+    <span class="text-xs text-gray-500 font-medium uppercase tracking-widest">Pi Status</span>
+    <div id="strip-bucket1" class="pi-indicator">
+      <span class="dot dot-waiting"></span>
+      <span class="pi-label">Bucket 1</span>
+    </div>
+    <div id="strip-bucket2" class="pi-indicator">
+      <span class="dot dot-waiting"></span>
+      <span class="pi-label">Bucket 2</span>
+    </div>
+    <div id="strip-bucket3" class="pi-indicator">
+      <span class="dot dot-waiting"></span>
+      <span class="pi-label">Bucket 3</span>
+    </div>
+  </div>
+  <div class="flex items-center gap-4 ml-auto">
+    <div id="strip-pump" class="flex items-center gap-1.5 text-xs text-gray-500">
+      <span class="pump-dot"></span>
+      <span id="strip-pump-label">Pumps idle</span>
+    </div>
+    <div id="strip-sync" class="text-xs text-gray-600 hidden">
+      <span>Sheets ↑ <span id="strip-sync-time">—</span></span>
+    </div>
+    <span id="connection-badge" class="conn-badge conn-connecting">⏳ Connecting</span>
+  </div>
+</div>
+
+<!-- ═══════════════════════ HEADER / NAV ══════════════════════════ -->
+<header class="main-header">
   <div class="flex items-center gap-3">
-    <span class="text-2xl">🌱</span>
-    <h1 class="text-xl font-bold text-green-400">Backyard Bucket Trial</h1>
+    <div class="logo-icon">🌱</div>
+    <div>
+      <h1 class="text-lg font-bold text-white leading-none">Backyard Bucket Trial</h1>
+      <div class="text-xs text-gray-500 mt-0.5">3-bucket comparison system</div>
+    </div>
   </div>
-  <div class="flex items-center gap-4 text-sm">
-    <span id="connection-badge" class="px-2 py-1 rounded bg-yellow-800 text-yellow-200">Connecting…</span>
-    <span class="text-gray-400" id="last-update-time">—</span>
-    <button onclick="showTab('dashboard')" class="nav-btn active" id="nav-dashboard">Dashboard</button>
-    <button onclick="showTab('charts')"    class="nav-btn"        id="nav-charts">Charts</button>
-    <button onclick="showTab('settings')"  class="nav-btn"        id="nav-settings">Settings</button>
-    <button onclick="showTab('events')"    class="nav-btn"        id="nav-events">Events</button>
-  </div>
+  <nav class="flex items-center gap-1">
+    <button onclick="showTab('dashboard')" class="nav-btn active" id="nav-dashboard">
+      <span>📊</span> Dashboard
+    </button>
+    <button onclick="showTab('charts')"    class="nav-btn"        id="nav-charts">
+      <span>📈</span> Charts
+    </button>
+    <button onclick="showTab('settings')"  class="nav-btn"        id="nav-settings">
+      <span>⚙️</span> Settings
+    </button>
+    <button onclick="showTab('events')"    class="nav-btn"        id="nav-events">
+      <span>📋</span> Events
+    </button>
+    <div class="text-xs text-gray-600 ml-2" id="last-update-time">—</div>
+  </nav>
 </header>
 
-<!-- ── MAIN CONTENT ─────────────────────────────────────────── -->
-<main class="p-4 max-w-screen-xl mx-auto">
+<!-- ═══════════════════════ MAIN CONTENT ══════════════════════════ -->
+<main class="main-content">
 
-  <!-- ═══════════════════════════════ DASHBOARD TAB ═══ -->
+  <!-- ─────────────────── DASHBOARD TAB ─────────────────── -->
   <section id="tab-dashboard">
 
     <!-- Pump Control Bar -->
-    <div class="bg-gray-900 border border-gray-700 rounded-xl p-4 mb-4 flex flex-wrap items-center gap-4">
-      <span class="font-bold text-gray-300">Irrigation Control</span>
-      <label class="text-sm text-gray-400">Duration (sec):
-        <input id="pump-duration" type="number" value="30" min="1" max="300"
-               class="ml-2 w-20 bg-gray-800 border border-gray-600 rounded px-2 py-1 text-white" />
-      </label>
-      <button id="pump-start-btn" onclick="triggerPumps()"
-              class="bg-green-700 hover:bg-green-600 text-white px-5 py-2 rounded-lg font-bold transition">
+    <div class="control-bar">
+      <div class="flex items-center gap-2">
+        <span class="text-sm font-semibold text-gray-300">💧 Irrigation</span>
+        <div class="control-input-group">
+          <input id="pump-duration" type="number" value="30" min="1" max="300" class="ctrl-input w-16" />
+          <span class="text-gray-500 text-xs">sec</span>
+        </div>
+      </div>
+      <button id="pump-start-btn" onclick="triggerPumps()" class="btn-pump-start">
         ▶ Irrigate All Buckets
       </button>
-      <button onclick="stopPumps()"
-              class="bg-red-800 hover:bg-red-700 text-white px-4 py-2 rounded-lg font-bold transition">
-        ■ Emergency Stop
+      <button onclick="stopPumps()" class="btn-pump-stop">
+        ■ Stop
       </button>
-      <div id="pump-status" class="text-gray-400 text-sm ml-auto"></div>
-    </div>
-
-    <!-- 3-Bucket Cards -->
-    <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6" id="bucket-grid">
-      <!-- generated by JS -->
-    </div>
-
-    <!-- Sampling Rate Controls -->
-    <div class="bg-gray-900 border border-gray-700 rounded-xl p-4 flex flex-wrap items-center gap-4">
-      <span class="font-bold text-gray-300">Sampling Interval</span>
-      <div class="flex items-center gap-2">
-        <label class="text-sm text-gray-400">Every</label>
-        <input id="interval-input" type="number" value="60" min="10" max="3600"
-               class="w-20 bg-gray-800 border border-gray-600 rounded px-2 py-1 text-white" />
-        <label class="text-sm text-gray-400">seconds</label>
-        <button onclick="setInterval_()" class="bg-blue-700 hover:bg-blue-600 text-white px-4 py-1 rounded transition text-sm">
-          Apply
-        </button>
+      <div id="pump-status-bar" class="flex items-center gap-2 ml-4 text-sm text-gray-500"></div>
+      <div class="flex items-center gap-3 ml-auto">
+        <span class="text-xs text-gray-500">Interval:</span>
+        <input id="interval-input" type="number" value="60" min="10" max="3600" class="ctrl-input w-16" />
+        <span class="text-xs text-gray-500">sec</span>
+        <button onclick="setInterval_()" class="btn-secondary text-xs">Apply</button>
+        <button onclick="syncSheets()" class="btn-secondary text-xs text-green-400">↑ Sync Sheets</button>
       </div>
-      <button onclick="syncSheets()" class="ml-auto bg-green-900 hover:bg-green-800 text-green-300 px-4 py-1 rounded transition text-sm">
-        ↑ Sync to Google Sheets now
-      </button>
+    </div>
+
+    <!-- 3 Bucket Columns -->
+    <div class="bucket-grid" id="bucket-grid">
+      <!-- JS builds these columns -->
     </div>
 
   </section>
 
-  <!-- ═══════════════════════════════ CHARTS TAB ═══════ -->
+  <!-- ─────────────────── CHARTS TAB ────────────────────── -->
   <section id="tab-charts" class="hidden">
-    <div class="flex flex-wrap gap-3 mb-4 items-center">
-      <label class="text-sm text-gray-400">Sensor:
-        <select id="chart-sensor-select" onchange="loadChart()" class="ml-2 bg-gray-800 border border-gray-600 rounded px-2 py-1 text-white">
-          <option value="co2">CO₂ (ppm)</option>
-          <option value="soil_moisture">Soil Moisture (%)</option>
-          <option value="temperature">Temperature (°C)</option>
-          <option value="humidity">Humidity (%)</option>
-          <option value="water_quality_orp">Water ORP (mV)</option>
-          <option value="ph">pH</option>
-        </select>
-      </label>
-      <label class="text-sm text-gray-400">Time range:
-        <select id="chart-hours-select" onchange="loadChart()" class="ml-2 bg-gray-800 border border-gray-600 rounded px-2 py-1 text-white">
-          <option value="2">Last 2 hours</option>
-          <option value="6">Last 6 hours</option>
-          <option value="24" selected>Last 24 hours</option>
-          <option value="72">Last 3 days</option>
-          <option value="168">Last week</option>
-        </select>
-      </label>
+    <div class="chart-controls">
+      <div class="flex flex-wrap items-center gap-4">
+        <div class="flex items-center gap-2">
+          <span class="text-xs text-gray-500 uppercase tracking-wider">Sensor</span>
+          <select id="chart-sensor-select" onchange="loadChart()" class="ctrl-select">
+            <option value="co2">CO₂ (ppm)</option>
+            <option value="soil_moisture">Soil Moisture (%)</option>
+            <option value="temperature">Temperature (°C)</option>
+            <option value="humidity">Humidity (%)</option>
+            <option value="water_quality_orp">ORP / Chlorine (mV)</option>
+            <option value="ph">pH</option>
+          </select>
+        </div>
+        <div class="flex items-center gap-2">
+          <span class="text-xs text-gray-500 uppercase tracking-wider">Range</span>
+          <select id="chart-hours-select" onchange="loadChart()" class="ctrl-select">
+            <option value="2">2 hours</option>
+            <option value="6">6 hours</option>
+            <option value="24" selected>24 hours</option>
+            <option value="72">3 days</option>
+            <option value="168">1 week</option>
+          </select>
+        </div>
+        <button onclick="exportCSV()" class="btn-secondary text-xs ml-auto">⬇ Export CSV</button>
+      </div>
     </div>
-    <div class="bg-gray-900 border border-gray-700 rounded-xl p-4">
-      <canvas id="main-chart" height="120"></canvas>
+    <div class="chart-wrap">
+      <canvas id="main-chart"></canvas>
     </div>
-    <p class="text-xs text-gray-600 mt-2 text-center">Lines = Bucket 1 (green) · Bucket 2 (blue) · Bucket 3 (orange)</p>
+    <div class="chart-legend-row">
+      <div class="chart-legend-item" style="--c:#4ade80"><span class="legend-dot"></span>Bucket 1</div>
+      <div class="chart-legend-item" style="--c:#60a5fa"><span class="legend-dot"></span>Bucket 2</div>
+      <div class="chart-legend-item" style="--c:#fb923c"><span class="legend-dot"></span>Bucket 3</div>
+    </div>
   </section>
 
-  <!-- ═══════════════════════════════ SETTINGS TAB ═════ -->
-  <section id="tab-settings" class="hidden max-w-xl">
-    <div class="bg-gray-900 border border-gray-700 rounded-xl p-6 space-y-6">
+  <!-- ─────────────────── SETTINGS TAB ─────────────────── -->
+  <section id="tab-settings" class="hidden">
+    <div class="settings-grid">
 
-      <h2 class="text-lg font-bold text-gray-200">Google Sheets Sync</h2>
-      <div>
-        <label class="block text-sm text-gray-400 mb-1">Apps Script Webhook URL</label>
-        <input id="setting-sheets-url" type="url" placeholder="https://script.google.com/macros/s/..."
-               class="w-full bg-gray-800 border border-gray-600 rounded px-3 py-2 text-white text-sm" />
-        <p class="text-xs text-gray-500 mt-1">Paste the URL you get after deploying the Apps Script as a web app.</p>
+      <div class="settings-card">
+        <h3 class="settings-heading">📊 Google Sheets Sync</h3>
+        <label class="field-label">Apps Script Webhook URL</label>
+        <input id="setting-sheets-url" type="url"
+               placeholder="https://script.google.com/macros/s/..."
+               class="field-input" />
+        <p class="field-hint">After deploying the Apps Script as a web app, paste the URL here.</p>
       </div>
 
-      <h2 class="text-lg font-bold text-gray-200">Push Alerts (ntfy.sh)</h2>
-      <div>
-        <label class="block text-sm text-gray-400 mb-1">ntfy Topic</label>
-        <input id="setting-ntfy-topic" type="text" placeholder="my-backyard-trial"
-               class="w-full bg-gray-800 border border-gray-600 rounded px-3 py-2 text-white text-sm" />
-        <p class="text-xs text-gray-500 mt-1">
-          Install the <b>ntfy</b> app on your phone → subscribe to this topic to receive alerts.
-        </p>
+      <div class="settings-card">
+        <h3 class="settings-heading">🔔 Push Alerts (ntfy.sh)</h3>
+        <label class="field-label">ntfy Topic Name</label>
+        <input id="setting-ntfy-topic" type="text"
+               placeholder="my-backyard-trial"
+               class="field-input" />
+        <p class="field-hint">Install the <b>ntfy</b> app → subscribe to this topic → get phone alerts.</p>
       </div>
 
-      <h2 class="text-lg font-bold text-gray-200">Automatic Irrigation</h2>
-      <div class="space-y-3">
-        <label class="flex items-center gap-2 cursor-pointer">
+      <div class="settings-card">
+        <h3 class="settings-heading">💧 Auto Irrigation Schedule</h3>
+        <label class="flex items-center gap-2 cursor-pointer mb-3">
           <input id="setting-irrigation-enabled" type="checkbox" class="w-4 h-4 accent-green-500" />
           <span class="text-sm text-gray-300">Enable scheduled irrigation</span>
         </label>
-        <div>
-          <label class="block text-sm text-gray-400 mb-1">Schedule (cron syntax)</label>
-          <input id="setting-irrigation-schedule" type="text" value="0 7,18 * * *"
-                 class="w-full bg-gray-800 border border-gray-600 rounded px-3 py-2 text-white text-sm font-mono" />
-          <p class="text-xs text-gray-500 mt-1">Default: <code>0 7,18 * * *</code> = 7 AM and 6 PM daily</p>
-        </div>
-        <div>
-          <label class="block text-sm text-gray-400 mb-1">Duration (seconds)</label>
-          <input id="setting-irrigation-duration" type="number" value="30" min="1" max="300"
-                 class="w-40 bg-gray-800 border border-gray-600 rounded px-3 py-2 text-white text-sm" />
+        <label class="field-label">Cron Schedule</label>
+        <input id="setting-irrigation-schedule" type="text" value="0 7,18 * * *" class="field-input font-mono" />
+        <p class="field-hint mb-3">Default: <code class="text-green-400">0 7,18 * * *</code> = 7 AM & 6 PM daily</p>
+        <label class="field-label">Duration (seconds)</label>
+        <input id="setting-irrigation-duration" type="number" value="30" min="1" max="300" class="field-input w-28" />
+      </div>
+
+      <div class="settings-card">
+        <h3 class="settings-heading">⚠️ Alert Thresholds</h3>
+        <div class="threshold-grid">
+          <div>
+            <label class="field-label">CO₂ high (ppm)</label>
+            <input id="alert-co2-high" type="number" value="2000" class="field-input" />
+          </div>
+          <div>
+            <label class="field-label">Soil moisture low (%)</label>
+            <input id="alert-soil-low" type="number" value="20" class="field-input" />
+          </div>
+          <div>
+            <label class="field-label">Temperature high (°C)</label>
+            <input id="alert-temp-high" type="number" value="40" class="field-input" />
+          </div>
         </div>
       </div>
 
-      <h2 class="text-lg font-bold text-gray-200">Alert Thresholds</h2>
-      <div class="grid grid-cols-2 gap-3 text-sm">
-        <div>
-          <label class="block text-gray-400 mb-1">CO₂ high alert (ppm)</label>
-          <input id="alert-co2-high" type="number" value="2000"
-                 class="w-full bg-gray-800 border border-gray-600 rounded px-2 py-1 text-white" />
-        </div>
-        <div>
-          <label class="block text-gray-400 mb-1">Soil moisture low (%)</label>
-          <input id="alert-soil-low" type="number" value="20"
-                 class="w-full bg-gray-800 border border-gray-600 rounded px-2 py-1 text-white" />
-        </div>
-        <div>
-          <label class="block text-gray-400 mb-1">Temperature high (°C)</label>
-          <input id="alert-temp-high" type="number" value="40"
-                 class="w-full bg-gray-800 border border-gray-600 rounded px-2 py-1 text-white" />
-        </div>
-      </div>
-
-      <button onclick="saveSettings()"
-              class="w-full bg-blue-700 hover:bg-blue-600 text-white py-2 rounded-lg font-bold transition">
-        Save Settings
-      </button>
-      <div id="settings-status" class="text-center text-sm text-gray-400"></div>
+    </div>
+    <div class="mt-6 flex items-center gap-4">
+      <button onclick="saveSettings()" class="btn-primary">Save All Settings</button>
+      <span id="settings-status" class="text-sm text-gray-400"></span>
     </div>
   </section>
 
-  <!-- ═══════════════════════════════ EVENTS TAB ═══════ -->
+  <!-- ─────────────────── EVENTS TAB ───────────────────── -->
   <section id="tab-events" class="hidden">
-    <div class="bg-gray-900 border border-gray-700 rounded-xl overflow-hidden">
-      <div class="p-3 border-b border-gray-700 flex items-center justify-between">
-        <span class="font-bold text-gray-300">Event Log</span>
-        <button onclick="loadEvents()" class="text-sm text-blue-400 hover:text-blue-300">Refresh</button>
+    <div class="events-card">
+      <div class="events-header">
+        <span class="font-semibold text-gray-300">Event Log</span>
+        <button onclick="loadEvents()" class="btn-secondary text-xs">Refresh</button>
       </div>
-      <div id="events-list" class="divide-y divide-gray-800 max-h-[70vh] overflow-y-auto text-sm">
-        <p class="p-4 text-gray-500">Loading…</p>
+      <div id="events-list" class="events-list">
+        <p class="text-center text-gray-600 py-8">Loading…</p>
       </div>
     </div>
   </section>
 
 </main>
+
+<!-- Toast container -->
+<div id="toast-container"></div>
 
 <script src="/static/js/dashboard.js"></script>
 <script src="/static/js/charts.js"></script>
