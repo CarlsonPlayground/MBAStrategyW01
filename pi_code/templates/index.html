@@ -106,6 +106,11 @@
   <!-- ─────────────────── IRRIGATION TAB ───────────────── -->
   <section id="tab-irrigation" class="hidden">
 
+    <!-- ══ Week Progress Widget ═══════════════════════════ -->
+    <div id="week-progress" class="mb-4">
+      <p class="text-gray-600 text-xs text-center py-3">Loading week progress…</p>
+    </div>
+
     <!-- ══ Section 1: Pump Calibration ════════════════════ -->
     <div class="irr-section">
       <h2 class="irr-section-title">🔧 Pump Calibration</h2>
@@ -129,18 +134,49 @@
             <input id="cal-duration" type="number" value="60" min="1" class="field-input w-28" />
           </div>
           <div class="irr-field">
-            <label class="field-label">Water Collected (inches)</label>
-            <input id="cal-volume" type="number" step="0.001" placeholder="e.g. 0.12" class="field-input w-28" />
-            <p class="field-hint">depth = volume ÷ bin area (sqft × 144 in²/ft²)</p>
+            <label class="field-label">Water Collected (inches depth)</label>
+            <div class="flex items-center gap-2">
+              <input id="cal-volume" type="number" step="0.00001" placeholder="e.g. 0.12000" class="field-input w-32" />
+              <button id="cal-bucket-btn" class="btn-secondary text-xs" type="button" title="Open unit converter">📐 Calc</button>
+            </div>
+            <p class="field-hint">Measure depth of water in the bin, OR use Calc to convert from ml / diameter.</p>
           </div>
           <div class="irr-field">
             <label class="field-label">Notes</label>
             <input id="cal-notes" type="text" placeholder="optional" class="field-input" />
           </div>
           <div class="irr-field flex items-end">
-            <button onclick="submitCalibration()" class="btn-primary">Save Calibration</button>
+            <button id="cal-submit-btn" onclick="submitCalibration()" class="btn-primary">Save Calibration</button>
           </div>
         </div>
+
+        <!-- Bin area calculator -->
+        <div id="cal-calculator" class="bin-calculator hidden">
+          <h4>📐 Volume → Inches Depth Calculator</h4>
+          <p class="text-xs text-gray-500 mb-2">Catch output from one dripper ring in a container, measure in ml, enter below.</p>
+          <div class="irr-form-row">
+            <div class="irr-field">
+              <label class="field-label">Bin Inner Diameter (inches)</label>
+              <input id="cal-bin-diameter" type="number" step="0.25" placeholder="e.g. 24" class="field-input w-24" />
+            </div>
+            <div class="irr-field">
+              <label class="field-label">Volume Collected (ml)</label>
+              <input id="cal-bin-depth" type="number" step="1" placeholder="e.g. 250" class="field-input w-24" />
+            </div>
+          </div>
+          <div class="calc-result-row">
+            <div class="calc-result-item">
+              <span class="calc-result-label">Bin Area</span>
+              <span class="calc-result-val" id="calc-area">—</span>
+            </div>
+            <div class="calc-result-item">
+              <span class="calc-result-label">Depth (inches)</span>
+              <span class="calc-result-val" id="calc-depth">—</span>
+            </div>
+            <button id="calc-copy" class="btn-primary text-xs" style="padding:6px 12px">Use This Value →</button>
+          </div>
+        </div>
+
         <div id="cal-result" class="irr-result hidden"></div>
       </div>
 
@@ -190,7 +226,7 @@
             <input id="et-notes" type="text" placeholder="source, conditions…" class="field-input" />
           </div>
           <div class="irr-field flex items-end">
-            <button onclick="submitETEntry()" class="btn-primary">Save ET Entry</button>
+            <button id="et-submit-btn" onclick="submitETEntry()" class="btn-primary">Save ET Entry</button>
           </div>
         </div>
         <div id="et-result" class="irr-result hidden"></div>
@@ -262,9 +298,10 @@
             <input id="plan-notes" type="text" placeholder="optional" class="field-input" />
           </div>
         </div>
-        <div class="flex items-center gap-3 mt-4">
+        <div id="plan-flow-rate-display" class="flow-rate-using warn mt-2">⚠ Calibrate a pump first to enable planning</div>
+        <div class="flex items-center gap-3 mt-3">
           <button onclick="previewPlan()" class="btn-secondary">👁 Preview</button>
-          <button onclick="submitPlan()" class="btn-primary">✓ Create Plan</button>
+          <button id="plan-submit-btn" onclick="submitPlan()" class="btn-primary">✓ Create Plan</button>
         </div>
         <div id="plan-preview" class="plan-preview hidden mt-4"></div>
         <div id="plan-result" class="irr-result hidden mt-3"></div>
@@ -413,13 +450,10 @@
         </div>
         <button onclick="exportCSV()" class="btn-secondary text-xs ml-auto">⬇ Export CSV</button>
       </div>
+      <div class="text-xs text-gray-600 mt-1">Phase start boundaries shown as vertical dashed lines.</div>
     </div>
-    <div class="chart-wrap"><canvas id="main-chart"></canvas></div>
-    <div class="chart-legend-row">
-      <div class="chart-legend-item" style="--c:#4ade80"><span class="legend-dot"></span>Bucket 1</div>
-      <div class="chart-legend-item" style="--c:#60a5fa"><span class="legend-dot"></span>Bucket 2</div>
-      <div class="chart-legend-item" style="--c:#fb923c"><span class="legend-dot"></span>Bucket 3</div>
-    </div>
+    <div id="chart-wrap" class="chart-wrap"><canvas id="main-chart"></canvas></div>
+    <div id="chart-legend-dynamic" class="chart-legend-row"></div>
   </section>
 
   <!-- ─────────────────── SETTINGS TAB ─────────────────── -->
@@ -480,10 +514,10 @@
       <div class="settings-card col-span-full">
         <h3 class="settings-heading">🏥 System Health</h3>
         <div class="flex gap-3 mb-3">
-          <button onclick="loadHealthCheck()" class="btn-secondary text-xs">Run Health Check</button>
+          <button onclick="loadHealthCheck()" class="btn-secondary text-xs">↻ Refresh Health Check</button>
         </div>
         <div id="health-detail" class="health-detail">
-          <p class="text-gray-600 text-sm">Click "Run Health Check" to see system status.</p>
+          <p class="text-gray-600 text-sm">Loading…</p>
         </div>
       </div>
 

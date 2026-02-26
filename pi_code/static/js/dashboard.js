@@ -172,6 +172,8 @@ function updateSensorCard(bucketId, sensorType) {
   const status  = isError ? "error" : getStatus(value, sensorType);
   const trend   = getTrend(state.sparkBufs[bucketId]?.[sensorType] || []);
   const age     = getAge(reading.timestamp);
+  const stale   = getStaleness(reading.timestamp);
+  const tsTitle = reading.timestamp ? new Date(reading.timestamp).toLocaleString() : "No data";
   const spark   = buildSparkline(state.sparkBufs[bucketId]?.[sensorType] || [], cfg.color);
 
   let visualEl = "";
@@ -196,14 +198,14 @@ function updateSensorCard(bucketId, sensorType) {
     ? `<span class="trend-badge trend-down">↓</span>`
     : `<span class="trend-badge trend-stable">—</span>`;
 
-  card.className = `sensor-card ${status === "warn" ? "warn" : status === "alert" ? "alert" : ""}`;
+  card.className = `sensor-card ${status === "warn" ? "warn" : status === "alert" ? "alert" : ""} ${stale}`;
   card.style.setProperty("--accent", cfg.color);
   card.innerHTML = `
     <div class="card-top-row">
       <span class="sensor-icon">${cfg.icon}</span>
       <span class="sensor-label">${cfg.label}</span>
       ${trendBadge}
-      <span class="age-badge">${age}</span>
+      <span class="age-badge ${stale}" title="${tsTitle}">${age}</span>
     </div>
     <div class="card-value-row">${valueDisplay}</div>
     <div class="delta-badge" id="delta-${bucketId}-${sensorType}"></div>
@@ -288,12 +290,21 @@ function getTrend(values) {
 }
 
 function getAge(ts) {
-  if (!ts) return "";
+  if (!ts) return "never";
   const secs = Math.floor((Date.now() - new Date(ts).getTime()) / 1000);
-  if (secs < 5)    return "just now";
+  if (secs < 10)   return "just now";
   if (secs < 60)   return `${secs}s ago`;
   if (secs < 3600) return `${Math.floor(secs/60)}m ago`;
   return `${Math.floor(secs/3600)}h ago`;
+}
+
+function getStaleness(ts) {
+  // Returns: "" | "stale-warn" | "stale-old"
+  if (!ts) return "stale-old";
+  const mins = (Date.now() - new Date(ts).getTime()) / 60000;
+  if (mins > 30) return "stale-old";
+  if (mins > 5)  return "stale-warn";
+  return "";
 }
 
 // ── SVG Sparkline ───────────────────────────────────────────────
@@ -364,6 +375,7 @@ async function loadLatestReadings() {
 
   } catch (e) {
     console.error("Failed to load initial data:", e);
+    toast("Could not load sensor data — is the server running?", "error");
   }
 }
 
@@ -381,6 +393,7 @@ async function triggerPumps() {
 }
 
 async function stopPumps() {
+  if (!confirm("Stop all pumps immediately?")) return;
   await fetch("/api/pump/stop", { method: "POST" });
   toast("■ Emergency stop sent", "warning");
 }
