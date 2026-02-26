@@ -3,13 +3,21 @@
 master_server.py — runs ONLY on the designated master Pi (Pi 1).
 
 Responsibilities:
-  • MQTT subscriber — receives readings from all 3 sensor nodes
-  • SQLite writes — persists every reading
+  • MQTT subscriber — receives readings from all sensor nodes
+  • SQLite writes — persists every reading with trial-phase tagging
   • Flask web server — serves the dashboard UI and REST API
   • Socket.IO — pushes live data to the browser
-  • APScheduler — handles automatic irrigation schedules
-  • Google Sheets sync — batches rows to the Apps Script webhook
-  • ntfy.sh alerts — pushes phone notifications when things go wrong
+  • APScheduler — pulse irrigation schedule execution + heartbeat monitoring
+  • Google Sheets sync — batches rows to Apps Script webhook
+  • ntfy.sh alerts — phone notifications for threshold, deviation, and offline events
+
+New in this version:
+  • Pump calibration (time + volume → flow rate in inches)
+  • ET-based weekly irrigation planning (ETc → 7-day pulse schedule)
+  • Pulse irrigation execution with actual-vs-plan logging
+  • Trial phase management (setup / crop / transition labels)
+  • Plan deviation alerts (ntfy.sh + event log)
+  • Health-check endpoints for all subsystems
 
 Usage:
   python3 master_server.py --config /path/to/config.yaml
@@ -34,6 +42,7 @@ from flask_socketio import SocketIO, emit
 
 from database import Database
 from cloud import SheetsSyncer
+from irrigation import ETPlanBuilder, PulseScheduler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -45,93 +54,124 @@ logging.basicConfig(
 )
 logger = logging.getLogger("master_server")
 
-# MQTT topics (mirror sensor_node.py)
-TOPIC_ALL_SENSORS  = "sensors/#"
-TOPIC_ALL_HEARTBEATS = "status/+/heartbeat"
-TOPIC_ALL_PUMP_STATUS = "status/+/pump"
-TOPIC_PUMP_CMD = "commands/pump"
+TOPIC_ALL_SENSORS       = "sensors/#"
+TOPIC_ALL_HEARTBEATS    = "status/+/heartbeat"
+TOPIC_ALL_PUMP_STATUS   = "status/+/pump"
+TOPIC_PUMP_CMD          = "commands/pump"
 
-# Flask app
 app = Flask(__name__, template_folder="templates", static_folder="static")
 app.config["SECRET_KEY"] = "backyardtrial"
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode="eventlet")
 
+BUCKET_IDS = ["bucket1", "bucket2", "bucket3"]
+
 
 class MasterServer:
     def __init__(self, config: dict):
-        self.cfg = config
+        self.cfg        = config
         self.master_cfg = config.get("master", {})
         self.mqtt_cfg   = config.get("mqtt", {})
 
-        db_path = self.master_cfg.get("database_path", "/home/pi/buckets.db")
-        self.db = Database(db_path)
+        db_path    = self.master_cfg.get("database_path", "/home/pi/buckets.db")
+        self.db    = Database(db_path)
 
-        # Track heartbeats: {bucket_id: last_seen_timestamp}
-        self._heartbeats: dict = {}
-        self._heartbeat_lock = threading.Lock()
-
-        # Track current pump state
-        self._pump_running = False
-        self._pump_duration = 30
+        self._heartbeats: dict  = {}
+        self._heartbeat_lock    = threading.Lock()
+        self._pump_running      = False
 
         # Google Sheets
-        sheets_url = self.master_cfg.get("sheets_webhook_url", "")
-        self.syncer = SheetsSyncer(sheets_url, self.db)
+        sheets_url   = self.master_cfg.get("sheets_webhook_url", "")
+        self.syncer  = SheetsSyncer(sheets_url, self.db)
 
-        # ntfy topic
         self._ntfy_topic = self.master_cfg.get("ntfy_topic", "my-backyard-trial")
-
-        # Alert config
-        self._alert_cfg = self.master_cfg.get("alerts", {})
+        self._alert_cfg  = self.master_cfg.get("alerts", {})
         self._pi_offline_secs = self._alert_cfg.get("pi_offline_seconds", 120)
 
-        # MQTT client
+        # Scheduler
+        self.scheduler = BackgroundScheduler()
+
+        # Flow rates from DB calibrations (refreshed lazily)
+        self._flow_rates: dict = {}
+        self._refresh_flow_rates()
+
+        # Pulse scheduler (integrates with APScheduler)
+        self.pulse_sched = PulseScheduler(
+            db=self.db,
+            scheduler=self.scheduler,
+            fire_pump=self._fire_pump_for_bucket,
+            send_alert=self._send_alert,
+            flow_rates=self._flow_rates,
+        )
+
+        # MQTT
         self.mqtt = mqtt.Client(client_id="master-server")
         self.mqtt.on_connect    = self._on_connect
         self.mqtt.on_message    = self._on_message
         self.mqtt.on_disconnect = self._on_disconnect
 
-        # Scheduler
-        self.scheduler = BackgroundScheduler()
         self._setup_scheduler()
-
-        # Store reference on app so routes can access it
         app.master = self
 
-    # ------------------------------------------------------------------
+    # ──────────────────────────────────────────────────────────────
+    # Flow rates
+    # ──────────────────────────────────────────────────────────────
+
+    def _refresh_flow_rates(self):
+        for bid in BUCKET_IDS:
+            rate = self.db.get_active_flow_rate(bid)
+            if rate:
+                self._flow_rates[bid] = rate
+        if self._flow_rates:
+            self.pulse_sched.flow_rates = self._flow_rates if hasattr(self, "pulse_sched") else self._flow_rates
+
+    def _avg_flow_rate(self) -> float:
+        rates = list(self._flow_rates.values())
+        if rates:
+            return sum(rates) / len(rates)
+        # fallback from config
+        return self.master_cfg.get("irrigation_contactor", {}).get(
+            "flow_rate_in_per_sec", 0.001
+        )
+
+    # ──────────────────────────────────────────────────────────────
     # Scheduler
-    # ------------------------------------------------------------------
+    # ──────────────────────────────────────────────────────────────
 
     def _setup_scheduler(self):
-        # Monitor Pi heartbeats every 60s
-        self.scheduler.add_job(self._check_heartbeats, "interval", seconds=60, id="heartbeat_check")
-
-        # Irrigation schedule (read from DB settings, reloaded dynamically)
+        # Heartbeat monitor every 60 s
+        self.scheduler.add_job(
+            self._check_heartbeats, "interval", seconds=60, id="heartbeat_check"
+        )
+        # Legacy cron schedule (kept for simple manual use)
         self._reload_irrigation_schedule()
-
-        # Sheets sync every 5 minutes
-        self.scheduler.add_job(lambda: self.syncer.sync_now(), "interval", minutes=5, id="sheets_sync")
+        # Sheets sync every 5 min
+        self.scheduler.add_job(
+            lambda: self.syncer.sync_now(), "interval", minutes=5, id="sheets_sync"
+        )
+        # Health check every 60 s
+        self.scheduler.add_job(
+            self._health_check, "interval", seconds=60, id="health_check"
+        )
 
     def _reload_irrigation_schedule(self):
         irr = self.db.get_setting("irrigation", {})
-        if self.scheduler.get_job("irrigation"):
-            self.scheduler.remove_job("irrigation")
-
+        if self.scheduler.get_job("irrigation_cron"):
+            self.scheduler.remove_job("irrigation_cron")
         if irr.get("enabled") and irr.get("schedule"):
             try:
-                trigger = CronTrigger.from_crontab(irr["schedule"])
-                duration = irr.get("duration_seconds", 30)
+                trigger   = CronTrigger.from_crontab(irr["schedule"])
+                duration  = irr.get("duration_seconds", 30)
                 self.scheduler.add_job(
                     lambda: self._fire_all_pumps(duration),
-                    trigger, id="irrigation"
+                    trigger, id="irrigation_cron"
                 )
-                logger.info(f"Irrigation scheduled: '{irr['schedule']}' for {duration}s")
+                logger.info(f"Cron irrigation: '{irr['schedule']}' for {duration}s")
             except Exception as e:
                 logger.error(f"Bad irrigation schedule: {e}")
 
-    # ------------------------------------------------------------------
+    # ──────────────────────────────────────────────────────────────
     # MQTT
-    # ------------------------------------------------------------------
+    # ──────────────────────────────────────────────────────────────
 
     def _on_connect(self, client, userdata, flags, rc):
         if rc == 0:
@@ -143,16 +183,14 @@ class MasterServer:
             logger.error(f"MQTT connect failed: rc={rc}")
 
     def _on_disconnect(self, client, userdata, rc):
-        logger.warning(f"MQTT disconnected (rc={rc}) — reconnecting ...")
+        logger.warning(f"MQTT disconnected (rc={rc}) — reconnecting…")
 
     def _on_message(self, client, userdata, msg):
         try:
             payload = json.loads(msg.payload.decode())
         except Exception:
             return
-
         topic = msg.topic
-
         if topic.startswith("sensors/"):
             self._handle_sensor_reading(payload)
         elif "/heartbeat" in topic:
@@ -165,11 +203,7 @@ class MasterServer:
             self.db.insert_reading(payload)
         except Exception as e:
             logger.error(f"DB write error: {e}")
-
-        # Check thresholds
         self._check_threshold(payload)
-
-        # Push to dashboard via WebSocket
         socketio.emit("sensor_reading", payload)
 
     def _handle_heartbeat(self, payload: dict):
@@ -179,13 +213,13 @@ class MasterServer:
         with self._heartbeat_lock:
             self._heartbeats[bid] = time.time()
         socketio.emit("pi_status", {
-            "bucket_id": bid,
-            "online": True,
-            "node_name": payload.get("node_name"),
-            "sensors": payload.get("sensors", []),
-            "pump_running": payload.get("pump_running", False),
+            "bucket_id":        bid,
+            "online":           True,
+            "node_name":        payload.get("node_name"),
+            "sensors":          payload.get("sensors", []),
+            "pump_running":     payload.get("pump_running", False),
             "interval_seconds": payload.get("interval_seconds", 60),
-            "timestamp": payload.get("timestamp"),
+            "timestamp":        payload.get("timestamp"),
         })
 
     def _handle_pump_status(self, payload: dict):
@@ -194,15 +228,14 @@ class MasterServer:
         bid    = payload.get("bucket_id")
         self.db.log_event("pump", f"Pump {status}", bucket_id=bid)
 
-    # ------------------------------------------------------------------
+    # ──────────────────────────────────────────────────────────────
     # Heartbeat monitoring
-    # ------------------------------------------------------------------
+    # ──────────────────────────────────────────────────────────────
 
     def _check_heartbeats(self):
         now = time.time()
         with self._heartbeat_lock:
             snapshot = dict(self._heartbeats)
-
         for bid, last_seen in snapshot.items():
             age = now - last_seen
             if age > self._pi_offline_secs:
@@ -212,21 +245,65 @@ class MasterServer:
                 self._send_alert(f"ALERT: {msg}")
                 socketio.emit("pi_status", {"bucket_id": bid, "online": False})
 
-    # ------------------------------------------------------------------
+    # ──────────────────────────────────────────────────────────────
+    # Health check
+    # ──────────────────────────────────────────────────────────────
+
+    def _health_check(self):
+        """
+        Check that all expected systems are functioning and alert on issues.
+        Checks: MQTT connection, active irrigation plan, sensor freshness.
+        """
+        issues = []
+
+        # MQTT connected?
+        if not self.mqtt.is_connected():
+            issues.append("MQTT broker disconnected")
+
+        # Sensors reported recently?
+        now = time.time()
+        with self._heartbeat_lock:
+            snapshot = dict(self._heartbeats)
+        for bid in BUCKET_IDS:
+            last = snapshot.get(bid)
+            if last and (now - last) > self._pi_offline_secs:
+                issues.append(f"{bid} sensor node silent")
+
+        # Active plan but no flow-rate calibration?
+        plan = self.db.get_active_plan()
+        if plan:
+            for bid in BUCKET_IDS:
+                if bid not in self._flow_rates:
+                    issues.append(
+                        f"No pump calibration for {bid} — flow rate unknown"
+                    )
+
+        if issues:
+            for issue in issues:
+                logger.warning(f"Health check: {issue}")
+                self.db.log_event("health", issue)
+            self._send_alert("HEALTH CHECK ISSUES:\n" + "\n".join(issues))
+
+        # Push health summary over WebSocket
+        socketio.emit("health_status", {
+            "ok":     len(issues) == 0,
+            "issues": issues,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+
+    # ──────────────────────────────────────────────────────────────
     # Threshold alerts
-    # ------------------------------------------------------------------
+    # ──────────────────────────────────────────────────────────────
 
     def _check_threshold(self, reading: dict):
         st  = reading.get("sensor_type")
         val = reading.get("value", 0)
         bid = reading.get("bucket_id", "?")
-
         alert_map = {
-            "co2":         ("co2_high_ppm",          lambda v, t: v > t, "CO2 HIGH"),
+            "co2":           ("co2_high_ppm",          lambda v, t: v > t, "CO2 HIGH"),
             "soil_moisture": ("soil_moisture_low_percent", lambda v, t: v < t, "Soil moisture LOW"),
-            "temperature": ("temperature_high_c",    lambda v, t: v > t, "Temperature HIGH"),
+            "temperature":   ("temperature_high_c",    lambda v, t: v > t, "Temperature HIGH"),
         }
-
         if st in alert_map:
             key, check, label = alert_map[st]
             threshold = self._alert_cfg.get(key)
@@ -235,9 +312,9 @@ class MasterServer:
                 logger.warning(msg)
                 self._send_alert(f"ALERT: {msg}")
 
-    # ------------------------------------------------------------------
-    # ntfy.sh push notifications
-    # ------------------------------------------------------------------
+    # ──────────────────────────────────────────────────────────────
+    # ntfy.sh
+    # ──────────────────────────────────────────────────────────────
 
     def _send_alert(self, message: str):
         if not self._ntfy_topic:
@@ -252,9 +329,9 @@ class MasterServer:
         except Exception as e:
             logger.warning(f"ntfy alert failed: {e}")
 
-    # ------------------------------------------------------------------
-    # Pump control
-    # ------------------------------------------------------------------
+    # ──────────────────────────────────────────────────────────────
+    # Pump helpers
+    # ──────────────────────────────────────────────────────────────
 
     def _fire_all_pumps(self, duration_seconds: int):
         logger.info(f"Firing all pumps for {duration_seconds}s")
@@ -262,7 +339,23 @@ class MasterServer:
         self.mqtt.publish(TOPIC_PUMP_CMD, json.dumps(cmd), qos=1)
         self.db.log_event("pump", f"Irrigation triggered: {duration_seconds}s")
         self._send_alert(f"Irrigation started: {duration_seconds}s")
-        socketio.emit("pump_event", {"status": "all_started", "duration_seconds": duration_seconds})
+        socketio.emit("pump_event", {
+            "status": "all_started",
+            "duration_seconds": duration_seconds,
+        })
+
+    def _fire_pump_for_bucket(self, bucket_id: str, duration_seconds: int):
+        cmd = {
+            "action": "start",
+            "duration_seconds": duration_seconds,
+            "bucket_id": bucket_id,
+        }
+        self.mqtt.publish(TOPIC_PUMP_CMD, json.dumps(cmd), qos=1)
+        socketio.emit("pump_event", {
+            "status": "started",
+            "bucket_id": bucket_id,
+            "duration_seconds": duration_seconds,
+        })
 
     def _stop_all_pumps(self):
         logger.info("Stopping all pumps")
@@ -270,14 +363,17 @@ class MasterServer:
         self.mqtt.publish(TOPIC_PUMP_CMD, json.dumps(cmd), qos=1)
         self.db.log_event("pump", "All pumps stopped manually")
 
-    # ------------------------------------------------------------------
-    # Flask REST API
-    # ------------------------------------------------------------------
+    # ──────────────────────────────────────────────────────────────
+    # Flask routes
+    # ──────────────────────────────────────────────────────────────
 
-    def register_routes(self):
+    def register_routes(self):  # noqa: C901
+
         @app.route("/")
         def index():
             return render_template("index.html")
+
+        # ── Sensor readings ─────────────────────────────────────
 
         @app.route("/api/readings")
         def api_readings():
@@ -285,7 +381,8 @@ class MasterServer:
             sensor_type = request.args.get("sensor")
             hours       = int(request.args.get("hours", 24))
             limit       = int(request.args.get("limit", 1000))
-            rows = self.db.get_readings(bucket_id, sensor_type, hours, limit)
+            phase_id    = request.args.get("phase_id", type=int)
+            rows = self.db.get_readings(bucket_id, sensor_type, hours, limit, phase_id)
             return jsonify(rows)
 
         @app.route("/api/latest")
@@ -308,6 +405,8 @@ class MasterServer:
             }
             return jsonify(statuses)
 
+        # ── Settings ────────────────────────────────────────────
+
         @app.route("/api/settings", methods=["GET"])
         def api_get_settings():
             return jsonify(self.db.get_all_settings())
@@ -319,14 +418,15 @@ class MasterServer:
                 return jsonify({"error": "No JSON body"}), 400
             for key, value in data.items():
                 self.db.set_setting(key, value)
-            # If irrigation settings changed, reload the schedule
             if "irrigation" in data:
                 self._reload_irrigation_schedule()
             return jsonify({"status": "ok"})
 
+        # ── Pump control ─────────────────────────────────────────
+
         @app.route("/api/pump/trigger", methods=["POST"])
         def api_pump_trigger():
-            body = request.get_json() or {}
+            body     = request.get_json() or {}
             duration = int(body.get("duration_seconds", 30))
             self._fire_all_pumps(duration)
             return jsonify({"status": "ok", "duration_seconds": duration})
@@ -336,10 +436,335 @@ class MasterServer:
             self._stop_all_pumps()
             return jsonify({"status": "ok"})
 
+        # ── Pump calibration ─────────────────────────────────────
+
+        @app.route("/api/pump/calibrate", methods=["POST"])
+        def api_pump_calibrate():
+            """
+            Input: { bucket_id, duration_seconds, volume_inches, notes? }
+            The user runs the pump for duration_seconds and measures how many
+            inches of water collected from one dripper ring.
+            """
+            body = request.get_json() or {}
+            bucket_id = body.get("bucket_id")
+            duration  = float(body.get("duration_seconds", 0))
+            volume    = float(body.get("volume_inches", 0))
+            notes     = body.get("notes", "")
+
+            if not bucket_id:
+                return jsonify({"error": "bucket_id required"}), 400
+            if duration <= 0:
+                return jsonify({"error": "duration_seconds must be > 0"}), 400
+            if volume <= 0:
+                return jsonify({"error": "volume_inches must be > 0"}), 400
+
+            cal = self.db.add_pump_calibration(bucket_id, duration, volume, notes)
+            self._refresh_flow_rates()
+            self.pulse_sched.flow_rates = self._flow_rates
+
+            self.db.log_event(
+                "calibration",
+                f"Pump calibration {bucket_id}: {volume}in in {duration}s "
+                f"→ {cal['flow_rate_in_per_sec']:.6f} in/s",
+            )
+            return jsonify({
+                "status": "ok",
+                "flow_rate_in_per_sec": cal["flow_rate_in_per_sec"],
+                "flow_rate_in_per_min": round(cal["flow_rate_in_per_sec"] * 60, 5),
+                **cal,
+            })
+
+        @app.route("/api/pump/calibrations")
+        def api_pump_calibrations():
+            bucket_id = request.args.get("bucket")
+            rows = self.db.get_pump_calibrations(bucket_id)
+            return jsonify(rows)
+
+        @app.route("/api/pump/flow_rate")
+        def api_pump_flow_rate():
+            """Return current active flow rates for all buckets."""
+            self._refresh_flow_rates()
+            rates = {}
+            for bid in BUCKET_IDS:
+                rate = self._flow_rates.get(bid)
+                rates[bid] = {
+                    "flow_rate_in_per_sec": rate,
+                    "flow_rate_in_per_min": round(rate * 60, 5) if rate else None,
+                    "calibrated": rate is not None,
+                }
+            return jsonify(rates)
+
+        # ── ET / weekly planning ──────────────────────────────────
+
+        @app.route("/api/et/weekly", methods=["GET"])
+        def api_et_get():
+            rows = self.db.get_et_weekly()
+            return jsonify(rows)
+
+        @app.route("/api/et/weekly", methods=["POST"])
+        def api_et_post():
+            """
+            Input: { week_start_date, et_inches, kc, crop_name?, notes? }
+            week_start_date is the Monday of the target week (ISO: YYYY-MM-DD).
+            """
+            body = request.get_json() or {}
+            week = body.get("week_start_date")
+            et   = float(body.get("et_inches", 0))
+            kc   = float(body.get("kc", 1.0))
+            crop = body.get("crop_name")
+            notes = body.get("notes", "")
+
+            if not week:
+                return jsonify({"error": "week_start_date required"}), 400
+            if et <= 0:
+                return jsonify({"error": "et_inches must be > 0"}), 400
+
+            entry = self.db.add_et_weekly(week, et, kc, crop, notes)
+            return jsonify({"status": "ok", **entry})
+
+        # ── Irrigation plan ───────────────────────────────────────
+
+        @app.route("/api/irrigation/plan", methods=["GET"])
+        def api_plan_list():
+            plans = self.db.get_irrigation_plans()
+            return jsonify(plans)
+
+        @app.route("/api/irrigation/plan/active", methods=["GET"])
+        def api_plan_active():
+            plan = self.db.get_active_plan()
+            return jsonify(plan or {})
+
+        @app.route("/api/irrigation/plan", methods=["POST"])
+        def api_plan_create():
+            """
+            Build a new weekly plan from ETc + pulse parameters.
+
+            Input: {
+              week_start_date,        # Monday ISO date
+              et_inches,              # reference ET for the week (inches)
+              kc,                     # crop coefficient (ETc = et × kc)
+              crop_name?,
+              pulse_duration_seconds, # seconds per pulse
+              pulse_interval_minutes, # minimum gap between pulses
+              irrigation_days?,       # list e.g. ["mon","tue",...] default all 7
+              application_efficiency?,# 0–1, default 0.9
+              notes?
+            }
+            """
+            body = request.get_json() or {}
+            week     = body.get("week_start_date")
+            et_in    = float(body.get("et_inches", 0))
+            kc       = float(body.get("kc", 1.0))
+            crop     = body.get("crop_name")
+            pulse_dur = int(body.get("pulse_duration_seconds", 30))
+            pulse_int = int(body.get("pulse_interval_minutes", 60))
+            irr_days  = body.get("irrigation_days")
+            eff       = float(body.get("application_efficiency", 0.9))
+            notes     = body.get("notes", "")
+
+            if not week:
+                return jsonify({"error": "week_start_date required"}), 400
+            if et_in <= 0:
+                return jsonify({"error": "et_inches must be > 0"}), 400
+            if pulse_dur <= 0:
+                return jsonify({"error": "pulse_duration_seconds must be > 0"}), 400
+
+            avg_rate = self._avg_flow_rate()
+            if avg_rate <= 0:
+                return jsonify({
+                    "error": "No pump calibration on file. "
+                             "Run a calibration first (/api/pump/calibrate)."
+                }), 400
+
+            etc_inches = round(et_in * kc, 4)
+            try:
+                builder = ETPlanBuilder(avg_rate, eff)
+                plan_json = builder.build(etc_inches, pulse_dur, pulse_int, irr_days)
+            except ValueError as e:
+                return jsonify({"error": str(e)}), 400
+
+            summary = plan_json.pop("__summary__", {})
+            pulses_per_day = summary.get("pulses_per_day", 1)
+
+            plan = self.db.create_irrigation_plan(
+                week_start_date=week,
+                etc_inches=etc_inches,
+                pulse_duration_seconds=pulse_dur,
+                pulse_interval_minutes=pulse_int,
+                pulses_per_day=pulses_per_day,
+                plan_json=plan_json,
+                crop_name=crop,
+                notes=notes,
+            )
+
+            # Reload pulse scheduler with new plan
+            self.pulse_sched.reload_plan()
+            self.db.log_event(
+                "plan",
+                f"New irrigation plan #{plan['id']} created for week {week} "
+                f"({etc_inches:.3f} in ETc, {pulses_per_day} pulses/day × {pulse_dur}s)",
+            )
+            self._send_alert(
+                f"📋 New irrigation plan for week of {week}: "
+                f"{etc_inches:.3f}in ETc, {pulses_per_day} pulses/day"
+            )
+            return jsonify({"status": "ok", "plan": plan, "summary": summary})
+
+        @app.route("/api/irrigation/plan/<int:plan_id>", methods=["GET"])
+        def api_plan_get(plan_id: int):
+            plan = self.db.get_irrigation_plan(plan_id)
+            if not plan:
+                return jsonify({"error": "Not found"}), 404
+            return jsonify(plan)
+
+        @app.route("/api/irrigation/plan/<int:plan_id>", methods=["PUT"])
+        def api_plan_update(plan_id: int):
+            """Adjust a plan mid-week (change pulse duration, schedule, etc.)."""
+            body = request.get_json() or {}
+            ok = self.db.update_irrigation_plan(plan_id, body)
+            if not ok:
+                return jsonify({"error": "Nothing to update or plan not found"}), 400
+            self.pulse_sched.reload_plan()
+            self.db.log_event("plan", f"Plan #{plan_id} modified: {list(body.keys())}")
+            return jsonify({"status": "ok"})
+
+        @app.route("/api/irrigation/plan/<int:plan_id>/verify", methods=["GET"])
+        def api_plan_verify(plan_id: int):
+            """Compare actual irrigation events to the plan."""
+            result = self.db.get_plan_verification(plan_id)
+            return jsonify(result)
+
+        @app.route("/api/irrigation/plan/<int:plan_id>/skip", methods=["POST"])
+        def api_plan_skip(plan_id: int):
+            """Mark a pulse as skipped."""
+            body     = request.get_json() or {}
+            day_key  = body.get("day")
+            pulse_no = int(body.get("pulse_number", 1))
+            reason   = body.get("reason", "")
+            if not day_key:
+                return jsonify({"error": "day required"}), 400
+            event = self.pulse_sched.skip_pulse(plan_id, day_key, pulse_no, reason)
+            return jsonify({"status": "ok", "event": event})
+
+        @app.route("/api/irrigation/pulse", methods=["POST"])
+        def api_manual_pulse():
+            """
+            Fire a single manual pulse for a bucket, logged against the
+            active plan if there is one.
+            """
+            body     = request.get_json() or {}
+            bucket   = body.get("bucket_id", "bucket1")
+            duration = int(body.get("duration_seconds", 30))
+            plan     = self.db.get_active_plan()
+            plan_id  = plan["id"] if plan else None
+            event    = self.pulse_sched.fire_manual_pulse(bucket, duration, plan_id)
+            return jsonify({"status": "ok", "event": event})
+
+        @app.route("/api/irrigation/events", methods=["GET"])
+        def api_irrigation_events():
+            plan_id = request.args.get("plan_id", type=int)
+            rows    = self.db.get_irrigation_events(plan_id=plan_id)
+            return jsonify(rows)
+
+        # ── Trial phases ──────────────────────────────────────────
+
+        @app.route("/api/trial/phases", methods=["GET"])
+        def api_phases_list():
+            return jsonify(self.db.get_trial_phases())
+
+        @app.route("/api/trial/phases/current", methods=["GET"])
+        def api_phases_current():
+            return jsonify(self.db.get_current_phase() or {})
+
+        @app.route("/api/trial/phases", methods=["POST"])
+        def api_phases_create():
+            """
+            Start a new trial phase (closes any open phase).
+            Input: { phase_name, phase_type, crop_name?, notes? }
+            phase_type: "setup" | "crop" | "transition" | "other"
+            """
+            body = request.get_json() or {}
+            name = body.get("phase_name")
+            ptype = body.get("phase_type", "other")
+            crop  = body.get("crop_name")
+            notes = body.get("notes", "")
+            if not name:
+                return jsonify({"error": "phase_name required"}), 400
+            phase = self.db.create_trial_phase(name, ptype, crop, notes)
+            self.db.log_event(
+                "phase",
+                f"New phase: '{name}' ({ptype})"
+                + (f" — {crop}" if crop else ""),
+            )
+            socketio.emit("phase_change", phase)
+            return jsonify({"status": "ok", "phase": phase})
+
+        @app.route("/api/trial/phases/<int:phase_id>", methods=["PUT"])
+        def api_phases_update(phase_id: int):
+            body = request.get_json() or {}
+            ok = self.db.update_trial_phase(phase_id, body)
+            return jsonify({"status": "ok" if ok else "no change"})
+
+        @app.route("/api/trial/phases/<int:phase_id>/close", methods=["POST"])
+        def api_phases_close(phase_id: int):
+            self.db.close_trial_phase(phase_id)
+            self.db.log_event("phase", f"Phase #{phase_id} closed")
+            return jsonify({"status": "ok"})
+
+        # ── Events / health ────────────────────────────────────────
+
         @app.route("/api/events")
         def api_events():
             rows = self.db.get_events(limit=200)
             return jsonify(rows)
+
+        @app.route("/api/health")
+        def api_health():
+            """System health: MQTT, sensor freshness, calibration status."""
+            now = time.time()
+            with self._heartbeat_lock:
+                snapshot = dict(self._heartbeats)
+            issues = []
+            sensors_ok = {}
+            for bid in BUCKET_IDS:
+                last = snapshot.get(bid)
+                if last is None:
+                    sensors_ok[bid] = {"status": "never_seen"}
+                elif (now - last) > self._pi_offline_secs:
+                    sensors_ok[bid] = {
+                        "status": "offline",
+                        "last_seen_ago": int(now - last),
+                    }
+                    issues.append(f"{bid} offline")
+                else:
+                    sensors_ok[bid] = {
+                        "status": "online",
+                        "last_seen_ago": int(now - last),
+                    }
+
+            calibrations = {}
+            for bid in BUCKET_IDS:
+                rate = self._flow_rates.get(bid)
+                calibrations[bid] = {
+                    "calibrated": rate is not None,
+                    "flow_rate_in_per_sec": rate,
+                }
+
+            active_plan = self.db.get_active_plan()
+            current_phase = self.db.get_current_phase()
+
+            return jsonify({
+                "ok":            len(issues) == 0,
+                "issues":        issues,
+                "mqtt_connected": self.mqtt.is_connected(),
+                "sensors":       sensors_ok,
+                "calibrations":  calibrations,
+                "active_plan":   active_plan,
+                "current_phase": current_phase,
+                "timestamp":     datetime.now(timezone.utc).isoformat(),
+            })
+
+        # ── Misc ───────────────────────────────────────────────────
 
         @app.route("/api/sync", methods=["POST"])
         def api_sync():
@@ -348,17 +773,16 @@ class MasterServer:
 
         @app.route("/api/interval", methods=["POST"])
         def api_set_interval():
-            body = request.get_json() or {}
+            body     = request.get_json() or {}
             interval = int(body.get("interval_seconds", 60))
             self.db.set_setting("collection_interval_seconds", interval)
-            # Broadcast new interval to all nodes via MQTT
             cmd = {"action": "set_interval", "interval_seconds": interval}
             self.mqtt.publish("commands/settings", json.dumps(cmd), qos=1)
             return jsonify({"status": "ok", "interval_seconds": interval})
 
-    # ------------------------------------------------------------------
+    # ──────────────────────────────────────────────────────────────
     # Main
-    # ------------------------------------------------------------------
+    # ──────────────────────────────────────────────────────────────
 
     def run(self):
         broker = self.mqtt_cfg["broker_host"]
@@ -377,7 +801,6 @@ class MasterServer:
         logger.info(f"Master server starting at http://{host}:{port}")
         socketio.run(app, host=host, port=port, allow_unsafe_werkzeug=True)
 
-        # Shutdown
         self.scheduler.shutdown()
         self.syncer.stop()
         self.mqtt.loop_stop()
@@ -385,8 +808,12 @@ class MasterServer:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Backyard Bucket Trial — Master Server")
-    parser.add_argument("--config", default="/home/pi/bucket-trial/config/config.yaml")
+    parser = argparse.ArgumentParser(
+        description="Backyard Bucket Trial — Master Server"
+    )
+    parser.add_argument(
+        "--config", default="/home/pi/bucket-trial/config/config.yaml"
+    )
     args = parser.parse_args()
 
     with open(args.config) as f:

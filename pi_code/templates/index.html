@@ -18,25 +18,27 @@
   <div class="flex items-center gap-5 flex-wrap">
     <span class="text-xs text-gray-500 font-medium uppercase tracking-widest">Pi Status</span>
     <div id="strip-bucket1" class="pi-indicator">
-      <span class="dot dot-waiting"></span>
-      <span class="pi-label">Bucket 1</span>
+      <span class="dot dot-waiting"></span><span class="pi-label">Bucket 1</span>
     </div>
     <div id="strip-bucket2" class="pi-indicator">
-      <span class="dot dot-waiting"></span>
-      <span class="pi-label">Bucket 2</span>
+      <span class="dot dot-waiting"></span><span class="pi-label">Bucket 2</span>
     </div>
     <div id="strip-bucket3" class="pi-indicator">
-      <span class="dot dot-waiting"></span>
-      <span class="pi-label">Bucket 3</span>
+      <span class="dot dot-waiting"></span><span class="pi-label">Bucket 3</span>
     </div>
+    <span id="phase-strip" class="phase-strip-badge"></span>
   </div>
   <div class="flex items-center gap-4 ml-auto">
     <div id="strip-pump" class="flex items-center gap-1.5 text-xs text-gray-500">
       <span class="pump-dot"></span>
       <span id="strip-pump-label">Pumps idle</span>
     </div>
+    <div id="strip-health" class="flex items-center gap-1.5 text-xs text-gray-500 cursor-pointer" onclick="showTab('settings')">
+      <span id="health-dot" class="dot dot-waiting"></span>
+      <span id="health-label">Health —</span>
+    </div>
     <div id="strip-sync" class="text-xs text-gray-600 hidden">
-      <span>Sheets ↑ <span id="strip-sync-time">—</span></span>
+      Sheets ↑ <span id="strip-sync-time">—</span>
     </div>
     <span id="connection-badge" class="conn-badge conn-connecting">⏳ Connecting</span>
   </div>
@@ -48,21 +50,27 @@
     <div class="logo-icon">🌱</div>
     <div>
       <h1 class="text-lg font-bold text-white leading-none">Backyard Bucket Trial</h1>
-      <div class="text-xs text-gray-500 mt-0.5">3-bucket comparison system</div>
+      <div class="text-xs text-gray-500 mt-0.5">3-bucket drip comparison system</div>
     </div>
   </div>
-  <nav class="flex items-center gap-1">
+  <nav class="flex items-center gap-1 flex-wrap">
     <button onclick="showTab('dashboard')" class="nav-btn active" id="nav-dashboard">
-      <span>📊</span> Dashboard
+      📊 Dashboard
     </button>
-    <button onclick="showTab('charts')"    class="nav-btn"        id="nav-charts">
-      <span>📈</span> Charts
+    <button onclick="showTab('irrigation')" class="nav-btn" id="nav-irrigation">
+      💧 Irrigation
     </button>
-    <button onclick="showTab('settings')"  class="nav-btn"        id="nav-settings">
-      <span>⚙️</span> Settings
+    <button onclick="showTab('trial')" class="nav-btn" id="nav-trial">
+      🌿 Trial Phases
     </button>
-    <button onclick="showTab('events')"    class="nav-btn"        id="nav-events">
-      <span>📋</span> Events
+    <button onclick="showTab('charts')" class="nav-btn" id="nav-charts">
+      📈 Charts
+    </button>
+    <button onclick="showTab('settings')" class="nav-btn" id="nav-settings">
+      ⚙️ Settings
+    </button>
+    <button onclick="showTab('events')" class="nav-btn" id="nav-events">
+      📋 Events
     </button>
     <div class="text-xs text-gray-600 ml-2" id="last-update-time">—</div>
   </nav>
@@ -73,22 +81,16 @@
 
   <!-- ─────────────────── DASHBOARD TAB ─────────────────── -->
   <section id="tab-dashboard">
-
-    <!-- Pump Control Bar -->
     <div class="control-bar">
       <div class="flex items-center gap-2">
-        <span class="text-sm font-semibold text-gray-300">💧 Irrigation</span>
-        <div class="control-input-group">
-          <input id="pump-duration" type="number" value="30" min="1" max="300" class="ctrl-input w-16" />
-          <span class="text-gray-500 text-xs">sec</span>
-        </div>
+        <span class="text-sm font-semibold text-gray-300">💧 Quick Irrigate</span>
+        <input id="pump-duration" type="number" value="30" min="1" max="300" class="ctrl-input w-16" />
+        <span class="text-gray-500 text-xs">sec</span>
       </div>
       <button id="pump-start-btn" onclick="triggerPumps()" class="btn-pump-start">
-        ▶ Irrigate All Buckets
+        ▶ Irrigate All
       </button>
-      <button onclick="stopPumps()" class="btn-pump-stop">
-        ■ Stop
-      </button>
+      <button onclick="stopPumps()" class="btn-pump-stop">■ Stop</button>
       <div id="pump-status-bar" class="flex items-center gap-2 ml-4 text-sm text-gray-500"></div>
       <div class="flex items-center gap-3 ml-auto">
         <span class="text-xs text-gray-500">Interval:</span>
@@ -98,10 +100,288 @@
         <button onclick="syncSheets()" class="btn-secondary text-xs text-green-400">↑ Sync Sheets</button>
       </div>
     </div>
+    <div class="bucket-grid" id="bucket-grid"></div>
+  </section>
 
-    <!-- 3 Bucket Columns -->
-    <div class="bucket-grid" id="bucket-grid">
-      <!-- JS builds these columns -->
+  <!-- ─────────────────── IRRIGATION TAB ───────────────── -->
+  <section id="tab-irrigation" class="hidden">
+
+    <!-- ══ Section 1: Pump Calibration ════════════════════ -->
+    <div class="irr-section">
+      <h2 class="irr-section-title">🔧 Pump Calibration</h2>
+      <p class="irr-section-desc">
+        Run your pump for a measured time, collect the water from one dripper ring,
+        measure the depth (inches) it would add to your bin, then enter below.
+        This gives you the flow rate in inches/second used for all planning.
+      </p>
+      <div class="irr-card">
+        <div class="irr-form-row">
+          <div class="irr-field">
+            <label class="field-label">Bucket</label>
+            <select id="cal-bucket" class="ctrl-select">
+              <option value="bucket1">Bucket 1</option>
+              <option value="bucket2">Bucket 2</option>
+              <option value="bucket3">Bucket 3</option>
+            </select>
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Run Time (seconds)</label>
+            <input id="cal-duration" type="number" value="60" min="1" class="field-input w-28" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Water Collected (inches)</label>
+            <input id="cal-volume" type="number" step="0.001" placeholder="e.g. 0.12" class="field-input w-28" />
+            <p class="field-hint">depth = volume ÷ bin area (sqft × 144 in²/ft²)</p>
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Notes</label>
+            <input id="cal-notes" type="text" placeholder="optional" class="field-input" />
+          </div>
+          <div class="irr-field flex items-end">
+            <button onclick="submitCalibration()" class="btn-primary">Save Calibration</button>
+          </div>
+        </div>
+        <div id="cal-result" class="irr-result hidden"></div>
+      </div>
+
+      <!-- Flow rate summary cards -->
+      <div id="flow-rate-cards" class="flow-rate-grid mt-4"></div>
+
+      <!-- Calibration history -->
+      <div id="cal-history" class="mt-4">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-xs text-gray-500 uppercase tracking-wider">Calibration History</span>
+          <button onclick="loadCalibrations()" class="btn-secondary text-xs">Refresh</button>
+        </div>
+        <div id="cal-history-list" class="irr-log-list">
+          <p class="text-center text-gray-600 py-4">Loading…</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- ══ Section 2: Weekly ET Input ════════════════════ -->
+    <div class="irr-section">
+      <h2 class="irr-section-title">📅 Weekly ET Input</h2>
+      <p class="irr-section-desc">
+        Every Sunday: enter the ET forecast for the coming week and the crop coefficient
+        for what's currently growing. ETc = ET × Kc is the total target irrigation for the week.
+      </p>
+      <div class="irr-card">
+        <div class="irr-form-row">
+          <div class="irr-field">
+            <label class="field-label">Week Start (Monday)</label>
+            <input id="et-week" type="date" class="field-input w-36" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Reference ET (inches/week)</label>
+            <input id="et-inches" type="number" step="0.01" placeholder="e.g. 1.25" class="field-input w-28" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Crop Name</label>
+            <input id="et-crop" type="text" placeholder="e.g. Beets" class="field-input w-28" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Kc (crop coefficient)</label>
+            <input id="et-kc" type="number" step="0.01" value="1.0" min="0.1" max="2.0" class="field-input w-20" />
+            <p class="field-hint">ETc = ET × Kc</p>
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Notes</label>
+            <input id="et-notes" type="text" placeholder="source, conditions…" class="field-input" />
+          </div>
+          <div class="irr-field flex items-end">
+            <button onclick="submitETEntry()" class="btn-primary">Save ET Entry</button>
+          </div>
+        </div>
+        <div id="et-result" class="irr-result hidden"></div>
+        <div id="etc-preview" class="etc-preview hidden">
+          ETc = <span id="etc-value">—</span> inches/week
+        </div>
+      </div>
+
+      <!-- ET history table -->
+      <div id="et-history" class="mt-4">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-xs text-gray-500 uppercase tracking-wider">ET History</span>
+          <button onclick="loadETHistory()" class="btn-secondary text-xs">Refresh</button>
+        </div>
+        <div id="et-history-list" class="irr-log-list">
+          <p class="text-center text-gray-600 py-4">Loading…</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- ══ Section 3: Irrigation Plan Builder ═══════════ -->
+    <div class="irr-section">
+      <h2 class="irr-section-title">📋 Weekly Irrigation Plan</h2>
+      <p class="irr-section-desc">
+        Build a pulse irrigation schedule for the coming week.  The planner divides
+        your ETc across 7 days and splits each day's depth into equal pulses.
+        Pulses are spread across the daylight window (6 AM – 8 PM).
+      </p>
+      <div class="irr-card">
+        <div class="irr-form-row">
+          <div class="irr-field">
+            <label class="field-label">Week Start (Monday)</label>
+            <input id="plan-week" type="date" class="field-input w-36" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">ETc (inches/week)</label>
+            <input id="plan-etc" type="number" step="0.001" placeholder="from ET entry above" class="field-input w-28" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Crop Name</label>
+            <input id="plan-crop" type="text" placeholder="e.g. Beets" class="field-input w-28" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Pulse Duration (sec)</label>
+            <input id="plan-pulse-dur" type="number" value="30" min="5" class="field-input w-20" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Min Gap Between Pulses (min)</label>
+            <input id="plan-pulse-gap" type="number" value="60" min="5" class="field-input w-20" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Irrigate on Days</label>
+            <div id="plan-days" class="day-picker">
+              <label class="day-btn"><input type="checkbox" value="mon" checked/> Mon</label>
+              <label class="day-btn"><input type="checkbox" value="tue" checked/> Tue</label>
+              <label class="day-btn"><input type="checkbox" value="wed" checked/> Wed</label>
+              <label class="day-btn"><input type="checkbox" value="thu" checked/> Thu</label>
+              <label class="day-btn"><input type="checkbox" value="fri" checked/> Fri</label>
+              <label class="day-btn"><input type="checkbox" value="sat" checked/> Sat</label>
+              <label class="day-btn"><input type="checkbox" value="sun" checked/> Sun</label>
+            </div>
+          </div>
+          <div class="irr-field">
+            <label class="field-label">App. Efficiency (0–1)</label>
+            <input id="plan-eff" type="number" step="0.01" value="0.90" min="0.1" max="1.0" class="field-input w-20" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Notes</label>
+            <input id="plan-notes" type="text" placeholder="optional" class="field-input" />
+          </div>
+        </div>
+        <div class="flex items-center gap-3 mt-4">
+          <button onclick="previewPlan()" class="btn-secondary">👁 Preview</button>
+          <button onclick="submitPlan()" class="btn-primary">✓ Create Plan</button>
+        </div>
+        <div id="plan-preview" class="plan-preview hidden mt-4"></div>
+        <div id="plan-result" class="irr-result hidden mt-3"></div>
+      </div>
+
+      <!-- Active plan display -->
+      <div id="active-plan-section" class="mt-6 hidden">
+        <div class="flex items-center justify-between mb-3">
+          <h3 class="text-sm font-semibold text-gray-200">Active Plan</h3>
+          <div class="flex gap-2">
+            <button onclick="loadActivePlan()" class="btn-secondary text-xs">Refresh</button>
+            <button onclick="verifyActivePlan()" class="btn-secondary text-xs text-green-400">✓ Verify</button>
+          </div>
+        </div>
+        <div id="active-plan-card" class="irr-card"></div>
+      </div>
+    </div>
+
+    <!-- ══ Section 4: Manual Pulse ════════════════════════ -->
+    <div class="irr-section">
+      <h2 class="irr-section-title">⚡ Manual Pulse</h2>
+      <p class="irr-section-desc">
+        Fire a single irrigation pulse outside the schedule.  This will be logged
+        against the active plan so it counts toward your weekly totals.
+      </p>
+      <div class="irr-card">
+        <div class="irr-form-row">
+          <div class="irr-field">
+            <label class="field-label">Bucket</label>
+            <select id="pulse-bucket" class="ctrl-select">
+              <option value="bucket1">Bucket 1</option>
+              <option value="bucket2">Bucket 2</option>
+              <option value="bucket3">Bucket 3</option>
+              <option value="all">All Buckets</option>
+            </select>
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Duration (seconds)</label>
+            <input id="pulse-duration" type="number" value="30" min="1" class="field-input w-24" />
+          </div>
+          <div class="irr-field flex items-end gap-2">
+            <button onclick="fireManualPulse()" class="btn-pump-start">▶ Fire Pulse</button>
+            <button onclick="stopPumps()" class="btn-pump-stop">■ Stop</button>
+          </div>
+        </div>
+        <div id="pulse-result" class="irr-result hidden mt-3"></div>
+      </div>
+    </div>
+
+    <!-- ══ Section 5: Plan History & Verification ════════ -->
+    <div class="irr-section">
+      <h2 class="irr-section-title">📊 Plan History & Verification</h2>
+      <div class="flex items-center justify-between mb-3">
+        <p class="irr-section-desc mb-0">Compare actual irrigation against each plan.</p>
+        <button onclick="loadPlanHistory()" class="btn-secondary text-xs">Refresh</button>
+      </div>
+      <div id="plan-history-list" class="space-y-3">
+        <p class="text-center text-gray-600 py-4">Loading…</p>
+      </div>
+    </div>
+
+  </section>
+
+  <!-- ─────────────────── TRIAL PHASES TAB ─────────────── -->
+  <section id="tab-trial" class="hidden">
+
+    <!-- Current phase banner -->
+    <div id="current-phase-banner" class="phase-banner mb-6"></div>
+
+    <!-- Start new phase -->
+    <div class="irr-section">
+      <h2 class="irr-section-title">🌿 Start New Trial Phase</h2>
+      <p class="irr-section-desc">
+        Label time periods in your trial: setup/test, a crop run, or a transition
+        between crops.  All sensor readings and irrigation events are tagged with
+        the active phase so you can filter and compare across phases later.
+      </p>
+      <div class="irr-card">
+        <div class="irr-form-row">
+          <div class="irr-field">
+            <label class="field-label">Phase Name</label>
+            <input id="phase-name" type="text" placeholder="e.g. Beets Trial 1" class="field-input" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Type</label>
+            <select id="phase-type" class="ctrl-select" onchange="toggleCropField()">
+              <option value="setup">Setup / Test</option>
+              <option value="crop">Crop Trial</option>
+              <option value="transition">Transition / Replanting</option>
+              <option value="other">Other</option>
+            </select>
+          </div>
+          <div class="irr-field" id="crop-name-field">
+            <label class="field-label">Crop Name</label>
+            <input id="phase-crop" type="text" placeholder="e.g. Beets" class="field-input w-32" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Notes</label>
+            <input id="phase-notes" type="text" placeholder="optional" class="field-input" />
+          </div>
+          <div class="irr-field flex items-end">
+            <button onclick="startNewPhase()" class="btn-primary">Start Phase</button>
+          </div>
+        </div>
+        <div id="phase-result" class="irr-result hidden mt-3"></div>
+      </div>
+    </div>
+
+    <!-- Phase timeline -->
+    <div class="irr-section">
+      <div class="flex items-center justify-between mb-3">
+        <h2 class="irr-section-title mb-0">Phase Timeline</h2>
+        <button onclick="loadTrialPhases()" class="btn-secondary text-xs">Refresh</button>
+      </div>
+      <div id="phase-timeline" class="phase-timeline">
+        <p class="text-center text-gray-600 py-4">Loading…</p>
+      </div>
     </div>
 
   </section>
@@ -134,9 +414,7 @@
         <button onclick="exportCSV()" class="btn-secondary text-xs ml-auto">⬇ Export CSV</button>
       </div>
     </div>
-    <div class="chart-wrap">
-      <canvas id="main-chart"></canvas>
-    </div>
+    <div class="chart-wrap"><canvas id="main-chart"></canvas></div>
     <div class="chart-legend-row">
       <div class="chart-legend-item" style="--c:#4ade80"><span class="legend-dot"></span>Bucket 1</div>
       <div class="chart-legend-item" style="--c:#60a5fa"><span class="legend-dot"></span>Bucket 2</div>
@@ -151,30 +429,26 @@
       <div class="settings-card">
         <h3 class="settings-heading">📊 Google Sheets Sync</h3>
         <label class="field-label">Apps Script Webhook URL</label>
-        <input id="setting-sheets-url" type="url"
-               placeholder="https://script.google.com/macros/s/..."
-               class="field-input" />
-        <p class="field-hint">After deploying the Apps Script as a web app, paste the URL here.</p>
+        <input id="setting-sheets-url" type="url" placeholder="https://script.google.com/macros/s/…" class="field-input" />
+        <p class="field-hint">Deploy the Apps Script as a web app and paste the URL here.</p>
       </div>
 
       <div class="settings-card">
         <h3 class="settings-heading">🔔 Push Alerts (ntfy.sh)</h3>
         <label class="field-label">ntfy Topic Name</label>
-        <input id="setting-ntfy-topic" type="text"
-               placeholder="my-backyard-trial"
-               class="field-input" />
-        <p class="field-hint">Install the <b>ntfy</b> app → subscribe to this topic → get phone alerts.</p>
+        <input id="setting-ntfy-topic" type="text" placeholder="my-backyard-trial" class="field-input" />
+        <p class="field-hint">Install the <b>ntfy</b> app → subscribe to this topic → get phone alerts for offline, threshold, and irrigation deviation events.</p>
       </div>
 
       <div class="settings-card">
-        <h3 class="settings-heading">💧 Auto Irrigation Schedule</h3>
+        <h3 class="settings-heading">💧 Auto Irrigation (Cron)</h3>
         <label class="flex items-center gap-2 cursor-pointer mb-3">
           <input id="setting-irrigation-enabled" type="checkbox" class="w-4 h-4 accent-green-500" />
-          <span class="text-sm text-gray-300">Enable scheduled irrigation</span>
+          <span class="text-sm text-gray-300">Enable cron-scheduled irrigation</span>
         </label>
         <label class="field-label">Cron Schedule</label>
         <input id="setting-irrigation-schedule" type="text" value="0 7,18 * * *" class="field-input font-mono" />
-        <p class="field-hint mb-3">Default: <code class="text-green-400">0 7,18 * * *</code> = 7 AM & 6 PM daily</p>
+        <p class="field-hint mb-3">Default: 7 AM & 6 PM daily. ET-based pulse plans (Irrigation tab) override this.</p>
         <label class="field-label">Duration (seconds)</label>
         <input id="setting-irrigation-duration" type="number" value="30" min="1" max="300" class="field-input w-28" />
       </div>
@@ -194,6 +468,22 @@
             <label class="field-label">Temperature high (°C)</label>
             <input id="alert-temp-high" type="number" value="40" class="field-input" />
           </div>
+          <div>
+            <label class="field-label">Irrigation deviation (%)</label>
+            <input id="alert-irr-dev" type="number" value="15" class="field-input" />
+            <p class="field-hint">Alert if actual vs planned deviates by this %</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Health status card -->
+      <div class="settings-card col-span-full">
+        <h3 class="settings-heading">🏥 System Health</h3>
+        <div class="flex gap-3 mb-3">
+          <button onclick="loadHealthCheck()" class="btn-secondary text-xs">Run Health Check</button>
+        </div>
+        <div id="health-detail" class="health-detail">
+          <p class="text-gray-600 text-sm">Click "Run Health Check" to see system status.</p>
         </div>
       </div>
 
@@ -209,7 +499,18 @@
     <div class="events-card">
       <div class="events-header">
         <span class="font-semibold text-gray-300">Event Log</span>
-        <button onclick="loadEvents()" class="btn-secondary text-xs">Refresh</button>
+        <div class="flex gap-2">
+          <select id="events-filter" onchange="loadEvents()" class="ctrl-select text-xs">
+            <option value="">All types</option>
+            <option value="pump">Pump</option>
+            <option value="plan">Plan</option>
+            <option value="calibration">Calibration</option>
+            <option value="phase">Phase</option>
+            <option value="alert">Alert</option>
+            <option value="health">Health</option>
+          </select>
+          <button onclick="loadEvents()" class="btn-secondary text-xs">Refresh</button>
+        </div>
       </div>
       <div id="events-list" class="events-list">
         <p class="text-center text-gray-600 py-8">Loading…</p>
@@ -219,10 +520,11 @@
 
 </main>
 
-<!-- Toast container -->
 <div id="toast-container"></div>
 
 <script src="/static/js/dashboard.js"></script>
 <script src="/static/js/charts.js"></script>
+<script src="/static/js/irrigation.js"></script>
+<script src="/static/js/trial.js"></script>
 </body>
 </html>

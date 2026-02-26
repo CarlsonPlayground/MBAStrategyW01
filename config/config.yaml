@@ -1,128 +1,158 @@
 # =============================================================
-# Backyard Bucket Trial — Main Configuration
+# Backyard Bucket Trial — Configuration
 # =============================================================
-# Copy this file to each Pi and edit the values marked with <-- CHANGE
+#
+# SYSTEM LAYOUT (per bin):
+#   • One circle of drip emitters around the inner perimeter of the bin
+#   • Plants spaced evenly on the dripper circle (crop-specific spacing)
+#   • 4-in-1 soil probe (moisture/temp/EC/pH) mounted vertically in center
+#   • Pump draws from reservoir, pushes through the dripper ring
+#   • One relay-switched contactor per bin controls the pump circuit
+#
+# BIN GEOMETRY:
+#   bin_diameter_in: 24         # inside diameter of bin (inches)
+#   dripper_circle_radius_in: 9 # radius of dripper circle (inches from center)
+#   probe_position: "center"    # 4-in-1 probe always in center
+#
+# TREATMENTS (one per bin):
+#   control   — no pH treatment (plain tap water)
+#   carbonic  — pH lowered with H₂CO₃ (CO₂ injection)
+#   sulfuric  — pH lowered with H₂SO₄
+# =============================================================
 
 # -----------------------------------------------
 # NODE IDENTITY
 # -----------------------------------------------
 node:
-  # Which Pi is this? "master", "node2", or "node3"
-  role: "master"            # <-- CHANGE on each Pi
-  bucket_id: "bucket1"      # <-- CHANGE: "bucket1", "bucket2", or "bucket3"
-  name: "Bucket 1 - Control" # <-- CHANGE: friendly name shown in dashboard
+  role: "master"          # <-- CHANGE: "master" (Pi 1) or "node" (Pi 2)
+  name: "Pi 1 — Control"  # <-- CHANGE: friendly name shown in dashboard
 
 # -----------------------------------------------
 # NETWORK — MQTT (master Pi is the broker)
 # -----------------------------------------------
 mqtt:
-  broker_host: "192.168.1.100"   # <-- CHANGE: master Pi's local IP address
+  broker_host: "192.168.1.100"  # <-- CHANGE: master Pi's local IP
   broker_port: 1883
   keepalive: 60
 
 # -----------------------------------------------
-# SENSORS — List every sensor attached to THIS Pi
-# Comment out sensors you don't have yet.
+# BIN GEOMETRY
 # -----------------------------------------------
-sensors:
-  # CO2 Sensor (MH-Z19B via UART, or SCD30 via I2C)
-  co2:
-    enabled: true
-    type: "mhz19b"           # Options: "mhz19b", "scd30", "mock"
-    uart_port: "/dev/ttyS0"  # MH-Z19B serial port (use /dev/ttyAMA0 on older Pis)
-    # i2c_address: 0x61      # Uncomment for SCD30
-
-  # Soil Moisture (capacitive sensor via ADS1115 ADC)
-  soil_moisture:
-    enabled: true
-    type: "ads1115"          # Options: "ads1115", "mock"
-    i2c_address: 0x48        # ADS1115 default address
-    channel: 0               # ADS1115 channel (0–3)
-    # Calibration: values at completely dry vs saturated
-    dry_value: 17000         # Raw ADC value when completely dry
-    wet_value: 8000          # Raw ADC value when saturated
-
-  # Temperature + Humidity (DHT22)
-  temperature:
-    enabled: true
-    type: "dht22"            # Options: "dht22", "dht11", "mock"
-    gpio_pin: 4              # BCM GPIO pin number
-
-  # Water Quality — ORP / Chlorine / Bleach
-  water_quality:
-    enabled: true
-    type: "orp_analog"       # Options: "orp_analog", "mock"
-    i2c_address: 0x48        # ADS1115 (share with soil moisture on ch 1)
-    channel: 1               # ADS1115 channel for ORP probe
-    # Calibration offset in mV
-    offset_mv: 0.0
-
-  # pH Sensor (analog via ADS1115)
-  ph:
-    enabled: false           # Set true when you have the sensor
-    type: "ph_analog"
-    i2c_address: 0x48
-    channel: 2
-    neutral_voltage: 2.5     # Voltage at pH 7.0
-    acid_voltage: 2.032      # Voltage at pH 4.0
-
-  # Water Level (ultrasonic HC-SR04)
-  water_level:
-    enabled: false
-    type: "hcsr04"
-    trigger_pin: 23
-    echo_pin: 24
-    max_depth_cm: 30.0       # Full bucket depth in cm
+bin_layout:
+  bin_diameter_in: 24           # Inner diameter of each bin (inches)
+  bin_area_sqft: 3.14           # ≈ π × (1 ft)²  — used for volume → depth conversion
+  dripper_circle_radius_in: 9   # Radius of emitter ring from bin center
+  emitters_per_ring: 8          # Number of drip emitters per ring
+  emitter_flow_rate_gph: 1.0    # Nominal emitter flow (GPH) — for reference
+  probe_position: "center"      # 4-in-1 probe is always in the center
 
 # -----------------------------------------------
-# PUMP
+# TREATMENTS — list every treatment on THIS Pi
 # -----------------------------------------------
-pump:
-  enabled: true
-  gpio_pin: 17               # <-- CHANGE: BCM GPIO pin to relay IN
-  active_low: true           # true = relay fires when GPIO goes LOW (most common)
-  max_duration_seconds: 300  # Safety cutoff — pump won't run longer than this
+treatments:
+
+  - id: control
+    name: "Control"
+
+    sensors:
+      # Inlet — pH probe in the incoming water line
+      inlet_ph:
+        enabled: true
+        type: ph_analog
+        i2c_address: 0x48
+        channel: 0
+        neutral_voltage: 2.5
+        acid_voltage: 2.032
+
+      # Center — 4-in-1 RS485 Modbus soil probe (humidity, temp, EC, pH)
+      bed_4in1:
+        enabled: true
+        type: rs485_modbus
+        uart_port: "/dev/ttyUSB0"
+        baudrate: 9600
+        modbus_address: 1
+
+      # Drainage — tipping-bucket flow meter at drain
+      drainage_tipping_bucket:
+        enabled: true
+        gpio_pin: 23
+        volume_per_tip_ml: 10.0
+        bounce_ms: 200
+
+    # Solenoid/relay for this bin's pump
+    valve:
+      enabled: true
+      gpio_pin: 17
+      active_low: true
+
 
 # -----------------------------------------------
 # DATA COLLECTION
 # -----------------------------------------------
 collection:
-  # How often to read sensors (seconds)
-  interval_seconds: 60       # Default: every 1 minute
-  # Send heartbeat to master this often
+  interval_seconds: 60
   heartbeat_interval_seconds: 30
 
 # -----------------------------------------------
-# MASTER-ONLY SETTINGS (ignored on sensor nodes)
+# MASTER-ONLY SETTINGS
 # -----------------------------------------------
 master:
-  # Flask web server
   web_host: "0.0.0.0"
   web_port: 5000
+  database_path: "/home/pi/bed-trial.db"
 
-  # SQLite database path
-  database_path: "/home/pi/buckets.db"
+  # ── Pump / irrigation contactor ──────────────────────────────
+  irrigation_contactor:
+    enabled: true
+    gpio_pin: 22           # <-- CHANGE: BCM GPIO to contactor relay
+    active_low: true
 
-  # Google Sheets — paste your Apps Script deployment URL here
-  # Leave empty to disable Sheets sync
-  sheets_webhook_url: ""     # <-- CHANGE: your Apps Script URL
+    # Initial flow rate estimate (in/sec) — overridden by calibration.
+    # To calibrate: run pump for known time, measure water depth in bin,
+    # POST to /api/pump/calibrate.
+    # depth_inches = volume_liters / bin_area_sqft / 0.02832
+    # (or use the calibration tool in the Irrigation tab of the dashboard)
+    flow_rate_in_per_sec: 0.001   # ~0.06 in/min placeholder
 
-  # ntfy.sh push alerts — pick any unique topic name
-  # Install ntfy app on phone, subscribe to this topic
-  ntfy_topic: "my-backyard-trial"  # <-- CHANGE to something unique
+  # ── Google Sheets ─────────────────────────────────────────────
+  sheets:
+    control:
+      webhook_url: ""    # <-- CHANGE: your Apps Script URL
+    carbonic:
+      webhook_url: ""
+    sulfuric:
+      webhook_url: ""
 
-  # Alert thresholds — sends ntfy alert when exceeded
+  # ── ntfy.sh push alerts ──────────────────────────────────────
+  ntfy_topic: "backyard-bed-trial"   # <-- CHANGE to something unique
+  # Install the ntfy app, subscribe to this topic → phone alerts for:
+  #   - Pi offline, sensor threshold, irrigation deviation, health check
+
+  # ── Alert thresholds ──────────────────────────────────────────
   alerts:
-    # How many seconds before a Pi is considered "offline"
     pi_offline_seconds: 120
+    ph_target: 6.5
+    ph_warn_delta: 0.5
+    ph_alert_delta: 1.5
+    temperature_high_c: 35
+    ec_high_mscm: 5.0
     co2_high_ppm: 2000
     soil_moisture_low_percent: 20
-    temperature_high_c: 40
+    # Alert when actual irrigation deviates from plan by more than this %
+    irrigation_deviation_alert_pct: 15
 
-  # Automatic irrigation schedule
-  irrigation:
-    # Set to true to enable scheduled irrigation
-    enabled: false
-    # Cron-style schedule (this = every day at 7:00 AM and 6:00 PM)
-    schedule: "0 7,18 * * *"
-    duration_seconds: 30
+  # ── Irrigation planning defaults ──────────────────────────────
+  irrigation_defaults:
+    # Default pulse parameters (overridable per plan)
+    pulse_duration_seconds: 30      # seconds per pulse
+    pulse_interval_minutes: 60      # minimum gap between pulses (minutes)
+    application_efficiency: 0.90    # assumed fraction of applied water absorbed
+    # Which days to irrigate by default (all 7)
+    default_irrigation_days:
+      - mon
+      - tue
+      - wed
+      - thu
+      - fri
+      - sat
+      - sun

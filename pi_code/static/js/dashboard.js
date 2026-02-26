@@ -464,15 +464,29 @@ async function saveSettings() {
 }
 
 // ── Events ──────────────────────────────────────────────────────
+const EVENT_BADGE_MAP = {
+  alert:       "event-badge-alert",
+  pump:        "event-badge-pump",
+  plan:        "event-badge-plan",
+  calibration: "event-badge-cal",
+  phase:       "event-badge-phase",
+  health:      "event-badge-health",
+};
+
 async function loadEvents() {
+  const filter = document.getElementById("events-filter")?.value || "";
   const res  = await fetch("/api/events");
-  const rows = await res.json();
+  const allRows = await res.json();
+  const rows = filter ? allRows.filter(e => e.event_type === filter) : allRows;
   const el   = document.getElementById("events-list");
-  if (!rows.length) { el.innerHTML = "<p class='text-center text-gray-600 py-8'>No events recorded yet.</p>"; return; }
+  if (!rows.length) {
+    el.innerHTML = "<p class='text-center text-gray-600 py-8'>No events recorded yet.</p>";
+    return;
+  }
   el.innerHTML = rows.map(e => `
     <div class="event-row">
       <span class="event-time">${new Date(e.timestamp).toLocaleString([], { month:"short", day:"numeric", hour:"2-digit", minute:"2-digit", second:"2-digit" })}</span>
-      <span class="event-badge ${e.event_type === "alert" ? "event-badge-alert" : e.event_type === "pump" ? "event-badge-pump" : "event-badge-other"}">${e.event_type}</span>
+      <span class="event-badge ${EVENT_BADGE_MAP[e.event_type] || "event-badge-other"}">${e.event_type}</span>
       <span class="event-desc">${e.description || ""}</span>
       ${e.bucket_id ? `<span class="event-bucket">${e.bucket_id}</span>` : ""}
     </div>
@@ -480,13 +494,20 @@ async function loadEvents() {
 }
 
 // ── Tab navigation ───────────────────────────────────────────────
+const ALL_TABS = ["dashboard", "irrigation", "trial", "charts", "settings", "events"];
+
 function showTab(name) {
-  ["dashboard", "charts", "settings", "events"].forEach(t => {
-    document.getElementById(`tab-${t}`).classList.toggle("hidden", t !== name);
-    document.getElementById(`nav-${t}`).classList.toggle("active", t === name);
+  ALL_TABS.forEach(t => {
+    const sec = document.getElementById(`tab-${t}`);
+    const nav = document.getElementById(`nav-${t}`);
+    if (sec) sec.classList.toggle("hidden", t !== name);
+    if (nav) nav.classList.toggle("active", t === name);
   });
-  if (name === "events") loadEvents();
-  if (name === "charts") loadChart();
+  if (name === "events")     loadEvents();
+  if (name === "charts")     loadChart();
+  if (name === "irrigation") initIrrigationTab();
+  if (name === "trial")      initTrialTab();
+  if (name === "settings")   loadHealthCheck();
 }
 
 // ── Toast ────────────────────────────────────────────────────────
