@@ -40,6 +40,7 @@
     <div id="strip-sync" class="text-xs text-gray-600 hidden">
       Sheets ↑ <span id="strip-sync-time">—</span>
     </div>
+    <span id="health-badge" class="conn-badge" style="display:none"></span>
     <span id="connection-badge" class="conn-badge conn-connecting">⏳ Connecting</span>
   </div>
 </div>
@@ -66,6 +67,9 @@
     <button onclick="showTab('charts')" class="nav-btn" id="nav-charts">
       📈 Charts
     </button>
+    <button onclick="showTab('analysis')" class="nav-btn" id="nav-analysis">
+      🔬 Analysis
+    </button>
     <button onclick="showTab('settings')" class="nav-btn" id="nav-settings">
       ⚙️ Settings
     </button>
@@ -73,6 +77,23 @@
       📋 Events
     </button>
     <div class="text-xs text-gray-600 ml-2" id="last-update-time">—</div>
+    <!-- Notification bell -->
+    <div class="notif-bell-wrap">
+      <button id="notif-bell-btn" class="notif-bell" onclick="toggleNotifPanel()" title="Notifications">
+        🔔
+        <span id="notif-badge" class="notif-count-badge" style="display:none">0</span>
+      </button>
+      <!-- Notification panel -->
+      <div id="notif-panel" class="notif-panel">
+        <div class="notif-panel-header">
+          <span class="font-semibold text-sm text-white">Notifications</span>
+          <button onclick="markAllRead()" class="btn-secondary text-xs">Mark all read</button>
+        </div>
+        <div id="notif-list" class="notif-list">
+          <p class="notif-loading">Loading…</p>
+        </div>
+      </div>
+    </div>
   </nav>
 </header>
 
@@ -448,6 +469,12 @@
             <option value="168">1 week</option>
           </select>
         </div>
+        <div class="flex items-center gap-2">
+          <span class="text-xs text-gray-500 uppercase tracking-wider">Phase</span>
+          <select id="chart-phase-filter" onchange="loadChart()" class="ctrl-select">
+            <option value="">All phases</option>
+          </select>
+        </div>
         <button onclick="exportCSV()" class="btn-secondary text-xs ml-auto">⬇ Export CSV</button>
       </div>
       <div class="text-xs text-gray-600 mt-1">Phase start boundaries shown as vertical dashed lines.</div>
@@ -510,6 +537,117 @@
         </div>
       </div>
 
+      <!-- Email settings -->
+      <div class="settings-card">
+        <h3 class="settings-heading">✉️ Email Notifications</h3>
+        <div class="irr-form-row">
+          <div class="irr-field">
+            <label class="field-label">SMTP Host</label>
+            <input id="email-smtp-host" type="text" placeholder="smtp.gmail.com" class="field-input" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Port</label>
+            <input id="email-smtp-port" type="number" value="587" class="field-input w-20" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">From / Username</label>
+            <input id="email-username" type="email" placeholder="you@gmail.com" class="field-input" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">App Password</label>
+            <input id="email-password" type="password" placeholder="••••••••" class="field-input" />
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Send Alerts To</label>
+            <input id="email-to" type="email" placeholder="recipient@example.com" class="field-input" />
+          </div>
+          <div class="irr-field flex items-end gap-2">
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input id="email-enabled" type="checkbox" class="w-4 h-4 accent-green-500" />
+              <span class="text-sm text-gray-300">Enable</span>
+            </label>
+          </div>
+        </div>
+        <div class="flex gap-2 mt-3">
+          <button onclick="saveEmailConfig()" class="btn-primary text-xs">Save Email Config</button>
+          <button onclick="testEmail()" class="btn-secondary text-xs">Send Test Email</button>
+        </div>
+        <div id="email-result" class="irr-result hidden mt-2"></div>
+      </div>
+
+      <!-- Sensor diagnostics -->
+      <div class="settings-card col-span-full">
+        <h3 class="settings-heading">🔌 Sensor Diagnostics</h3>
+        <p class="text-xs text-gray-500 mb-3">
+          Quick board showing all sensors, last value, and age. Stale sensors highlighted in amber/red.
+        </p>
+        <div id="diagnostics-board" class="diagnostics-board">
+          <p class="text-gray-600 text-sm text-center py-4">Loading…</p>
+        </div>
+        <button onclick="loadDiagnostics()" class="btn-secondary text-xs mt-3">↻ Refresh Diagnostics</button>
+      </div>
+
+      <!-- pH calibration tracker -->
+      <div class="settings-card col-span-full">
+        <h3 class="settings-heading">🧪 pH Probe Calibration</h3>
+        <p class="irr-section-desc">Log when each pH probe was calibrated. A reminder will appear 6–8 weeks later.</p>
+
+        <!-- Status cards -->
+        <div id="ph-cal-status" class="ph-cal-status-grid mb-4">
+          <p class="text-gray-600 text-sm text-center py-3">Loading…</p>
+        </div>
+
+        <!-- Log calibration form -->
+        <div class="irr-card mt-2">
+          <h4 class="text-xs font-semibold text-gray-400 uppercase tracking-wide mb-3">Log a Calibration</h4>
+          <div class="irr-form-row">
+            <div class="irr-field">
+              <label class="field-label">Probe ID</label>
+              <input id="ph-probe-id" type="text" placeholder="e.g. bucket1_inlet" class="field-input" />
+            </div>
+            <div class="irr-field">
+              <label class="field-label">Probe Label</label>
+              <input id="ph-probe-label" type="text" placeholder="e.g. Bucket 1 Inlet pH" class="field-input" />
+            </div>
+            <div class="irr-field">
+              <label class="field-label">Method</label>
+              <select id="ph-cal-method" class="ctrl-select">
+                <option value="2-point">2-point</option>
+                <option value="3-point">3-point</option>
+                <option value="1-point">1-point check</option>
+              </select>
+            </div>
+            <div class="irr-field">
+              <label class="field-label">Calibrated By</label>
+              <input id="ph-cal-by" type="text" placeholder="your name" class="field-input" />
+            </div>
+            <div class="irr-field">
+              <label class="field-label">Next Due (weeks)</label>
+              <input id="ph-due-weeks" type="number" value="7" min="1" max="26" class="field-input w-20" />
+            </div>
+            <div class="irr-field">
+              <label class="field-label">Notes</label>
+              <input id="ph-cal-notes" type="text" placeholder="pH 4 & 7 buffers…" class="field-input" />
+            </div>
+            <div class="irr-field flex items-end">
+              <button onclick="submitPhCalibration()" class="btn-primary text-xs">Log Calibration</button>
+            </div>
+          </div>
+          <div id="ph-cal-result" class="irr-result hidden mt-2"></div>
+        </div>
+
+        <!-- History table -->
+        <div id="ph-cal-history" class="mt-4">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs text-gray-500 uppercase tracking-wider">Calibration History</span>
+            <button onclick="loadPhCalHistory()" class="btn-secondary text-xs">Refresh</button>
+          </div>
+          <div id="ph-cal-history-list" class="irr-log-list">
+            <p class="text-center text-gray-600 py-3">Loading…</p>
+          </div>
+        </div>
+      </div>
+
       <!-- Health status card -->
       <div class="settings-card col-span-full">
         <h3 class="settings-heading">🏥 System Health</h3>
@@ -526,6 +664,83 @@
       <button onclick="saveSettings()" class="btn-primary">Save All Settings</button>
       <span id="settings-status" class="text-sm text-gray-400"></span>
     </div>
+  </section>
+
+  <!-- ─────────────────── ANALYSIS TAB ────────────────── -->
+  <section id="tab-analysis" class="hidden">
+
+    <!-- Phase Stats Pivot Table -->
+    <div class="irr-section">
+      <div class="flex items-center justify-between mb-3">
+        <h2 class="irr-section-title mb-0">🔬 Phase Statistics</h2>
+        <button onclick="loadPhaseStats()" class="btn-secondary text-xs">↻ Refresh</button>
+      </div>
+      <p class="irr-section-desc">Mean ± stdev per sensor per phase. Background colour shows coefficient of variation (low/med/high).</p>
+      <div id="stats-pivot-table">
+        <p class="text-gray-600 text-sm text-center py-6">Loading…</p>
+      </div>
+    </div>
+
+    <!-- Phase Comparison Chart -->
+    <div class="irr-section">
+      <h2 class="irr-section-title">📈 Phase Comparison</h2>
+      <p class="irr-section-desc">Overlay two phases on a shared time axis (hours into phase). Select a sensor and two phases.</p>
+      <div class="irr-card">
+        <div class="irr-form-row">
+          <div class="irr-field">
+            <label class="field-label">Phase A</label>
+            <select id="compare-phase-a" class="ctrl-select">
+              <option value="">— select —</option>
+            </select>
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Phase B</label>
+            <select id="compare-phase-b" class="ctrl-select">
+              <option value="">— select —</option>
+            </select>
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Sensor</label>
+            <select id="compare-sensor" class="ctrl-select">
+              <option value="co2">CO₂</option>
+              <option value="soil_moisture">Soil Moisture</option>
+              <option value="temperature">Temperature</option>
+              <option value="humidity">Humidity</option>
+              <option value="ph">pH</option>
+            </select>
+          </div>
+          <div class="irr-field">
+            <label class="field-label">Bucket (optional)</label>
+            <select id="compare-bucket" class="ctrl-select">
+              <option value="">All buckets</option>
+              <option value="bucket1">Bucket 1</option>
+              <option value="bucket2">Bucket 2</option>
+              <option value="bucket3">Bucket 3</option>
+            </select>
+          </div>
+          <div class="irr-field flex items-end">
+            <button onclick="loadCompareChart()" class="btn-primary">Compare</button>
+          </div>
+        </div>
+        <p id="compare-error" class="text-red-400 text-xs mt-2 hidden"></p>
+      </div>
+      <div class="compare-chart-wrap mt-4">
+        <canvas id="compare-chart"></canvas>
+      </div>
+    </div>
+
+    <!-- Irrigation by Phase -->
+    <div class="irr-section">
+      <div class="flex items-center justify-between mb-3">
+        <h2 class="irr-section-title mb-0">💧 Irrigation by Phase</h2>
+        <button onclick="loadIrrigationByPhase()" class="btn-secondary text-xs">↻ Refresh</button>
+      </div>
+      <p class="irr-section-desc">Planned vs actual irrigation totals, grouped by trial phase.</p>
+      <div id="irr-by-phase-table">
+        <p class="text-gray-600 text-sm text-center py-4">Loading…</p>
+      </div>
+    </div>
+
   </section>
 
   <!-- ─────────────────── EVENTS TAB ───────────────────── -->
@@ -560,5 +775,8 @@
 <script src="/static/js/charts.js"></script>
 <script src="/static/js/irrigation.js"></script>
 <script src="/static/js/trial.js"></script>
+<script src="/static/js/analysis.js"></script>
+<script src="/static/js/notifications.js"></script>
+<script src="/static/js/settings_extra.js"></script>
 </body>
 </html>

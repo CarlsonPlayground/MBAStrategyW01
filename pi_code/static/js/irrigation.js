@@ -146,7 +146,10 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 function initIrrigationTab() {
-  loadFlowRates();
+  loadFlowRates().then(() => {
+    // Auto-preview plan once flow rate is loaded and ETc is pre-filled
+    if (_activeFlowRate) updatePlanPreview();
+  });
   loadCalibrations();
   loadETHistory();
   loadActivePlan();
@@ -220,6 +223,34 @@ async function loadWeekProgress() {
     const devClass = dev === null ? "" : Math.abs(dev) < 5 ? "dev-ok" : Math.abs(dev) < 15 ? "dev-warn" : "dev-alert";
     const fillColor = pct < 50 ? "#3b82f6" : pct < 90 ? "#22c55e" : "#f59e0b";
 
+    // Daily breakdown mini-bars: per-day planned vs actual
+    const pj = plan.plan_json || {};
+    const maxDayIn = Math.max(...DAY_NAMES_ORD.map(d => pj[d]?.total_inches || 0), 0.001);
+    const dailyActuals = {};   // day → applied inches
+    actuals.forEach(e => {
+      const note = (e.notes || "").toLowerCase();
+      // notes field holds the day name from _log_planned_events
+      const dayKey = DAY_NAMES_ORD.find(d => note.startsWith(d));
+      if (dayKey) {
+        dailyActuals[dayKey] = (dailyActuals[dayKey] || 0) + (e.actual_inches || 0);
+      }
+    });
+    const miniBarHtml = DAY_NAMES_ORD.map(d => {
+      const dayPlan = pj[d] || {};
+      const plannedIn = dayPlan.total_inches || 0;
+      const actualIn  = dailyActuals[d]     || 0;
+      const planPct   = maxDayIn > 0 ? (plannedIn / maxDayIn) * 100 : 0;
+      const actPct    = plannedIn > 0 ? Math.min(100, (actualIn / plannedIn) * 100) : 0;
+      const active    = dayPlan.irrigate;
+      return `
+        <div class="wp-day-col ${active ? "" : "wp-day-rest"}" title="${DAY_LABELS[d]}: planned ${plannedIn.toFixed(4)}in, applied ${actualIn.toFixed(4)}in">
+          <div class="wp-day-bar-outer" style="height:${planPct.toFixed(0)}%">
+            <div class="wp-day-bar-inner" style="height:${actPct.toFixed(0)}%"></div>
+          </div>
+          <div class="wp-day-label">${DAY_LABELS[d].slice(0,1)}</div>
+        </div>`;
+    }).join("");
+
     el.innerHTML = `
       <div class="week-progress-inner">
         <div class="week-progress-labels">
@@ -238,6 +269,7 @@ async function loadWeekProgress() {
         <div class="week-progress-bar-track">
           <div class="week-progress-bar-fill" style="width:${pct.toFixed(1)}%;background:${fillColor}"></div>
         </div>
+        <div class="wp-daily-bars">${miniBarHtml}</div>
         <div class="week-progress-sub">
           <span class="text-gray-600 text-xs">ETc target: ${plan.etc_inches} in</span>
           <span class="text-gray-600 text-xs">${actuals.length} pulses fired</span>
@@ -285,7 +317,8 @@ async function submitCalibration() {
 }
 
 async function loadFlowRates() {
-  const res  = await fetch("/api/pump/flow_rate");
+  const res  = await fetch("/api/pump/flow_rate").catch(() => null);
+  if (!res) return;
   const data = await res.json();
   _activeFlowRates = {};
   let totalRate = 0, count = 0;

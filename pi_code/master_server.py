@@ -26,10 +26,12 @@ import argparse
 import json
 import logging
 import signal
+import smtplib
 import sys
 import threading
 import time
 from datetime import datetime, timezone
+from email.mime.text import MIMEText
 from typing import Optional
 
 import paho.mqtt.client as mqtt
@@ -86,6 +88,9 @@ class MasterServer:
         self._ntfy_topic = self.master_cfg.get("ntfy_topic", "my-backyard-trial")
         self._alert_cfg  = self.master_cfg.get("alerts", {})
         self._pi_offline_secs = self._alert_cfg.get("pi_offline_seconds", 120)
+
+        # Email config (loaded from settings DB, overridden by config.yaml)
+        self._email_cfg: dict = self.master_cfg.get("email", {})
 
         # Scheduler
         self.scheduler = BackgroundScheduler()
@@ -151,6 +156,11 @@ class MasterServer:
         # Health check every 60 s
         self.scheduler.add_job(
             self._health_check, "interval", seconds=60, id="health_check"
+        )
+        # pH calibration due-date check daily at 8 AM
+        self.scheduler.add_job(
+            self._check_ph_calibrations_due, "cron", hour=8, minute=0,
+            id="ph_cal_check"
         )
 
     def _reload_irrigation_schedule(self):
@@ -313,21 +323,99 @@ class MasterServer:
                 self._send_alert(f"ALERT: {msg}")
 
     # ──────────────────────────────────────────────────────────────
-    # ntfy.sh
+    # ntfy.sh + email + notification center
     # ──────────────────────────────────────────────────────────────
 
-    def _send_alert(self, message: str):
-        if not self._ntfy_topic:
+    def _send_alert(self, message: str, title: str = "Backyard Trial Alert",
+                    category: str = "alert", priority: str = "high",
+                    bucket_id: Optional[str] = None):
+        """Push ntfy.sh notification, log to DB notification center, optionally email."""
+        # ntfy.sh push
+        if self._ntfy_topic:
+            try:
+                requests.post(
+                    f"https://ntfy.sh/{self._ntfy_topic}",
+                    data=message.encode("utf-8"),
+                    headers={"Title": title, "Priority": priority},
+                    timeout=5,
+                )
+            except Exception as e:
+                logger.warning(f"ntfy alert failed: {e}")
+
+        # Log to notification center
+        try:
+            notif = self.db.add_notification(
+                title=title,
+                message=message,
+                category=category,
+                priority=priority,
+                bucket_id=bucket_id,
+                phase_id=self.db._current_phase_id(),
+            )
+            socketio.emit("notification", notif)
+        except Exception as e:
+            logger.warning(f"Notification log failed: {e}")
+
+        # Optionally send email
+        email_cfg = self._get_email_cfg()
+        if email_cfg.get("enabled") and priority == "high":
+            self._send_email(title, message, email_cfg)
+
+    def _get_email_cfg(self) -> dict:
+        """Merge config.yaml email settings with DB-stored overrides."""
+        db_email = self.db.get_setting("email_config", {}) or {}
+        merged = {**self._email_cfg, **db_email}
+        return merged
+
+    def _send_email(self, subject: str, body: str, email_cfg: Optional[dict] = None):
+        cfg = email_cfg or self._get_email_cfg()
+        if not cfg.get("enabled"):
+            return
+        to_addr   = cfg.get("to_email")
+        from_addr = cfg.get("from_email", to_addr)
+        host      = cfg.get("smtp_host", "smtp.gmail.com")
+        port      = int(cfg.get("smtp_port", 587))
+        username  = cfg.get("username", from_addr)
+        password  = cfg.get("password", "")
+        if not to_addr or not password:
+            logger.warning("Email not configured (missing to_email or password)")
             return
         try:
-            requests.post(
-                f"https://ntfy.sh/{self._ntfy_topic}",
-                data=message.encode("utf-8"),
-                headers={"Title": "Backyard Trial Alert", "Priority": "high"},
-                timeout=5,
-            )
+            msg = MIMEText(body)
+            msg["Subject"] = f"[Backyard Trial] {subject}"
+            msg["From"]    = from_addr
+            msg["To"]      = to_addr
+            with smtplib.SMTP(host, port, timeout=10) as smtp:
+                smtp.starttls()
+                smtp.login(username, password)
+                smtp.send_message(msg)
+            logger.info(f"Email sent: {subject}")
         except Exception as e:
-            logger.warning(f"ntfy alert failed: {e}")
+            logger.warning(f"Email send failed: {e}")
+
+    def _check_ph_calibrations_due(self):
+        """Check if any pH probes are due for calibration and notify."""
+        try:
+            statuses = self.db.get_ph_calibration_status()
+        except Exception:
+            return
+        for s in statuses:
+            if s["status"] == "overdue":
+                msg = (
+                    f"pH probe '{s.get('probe_label') or s['probe_id']}' "
+                    f"is OVERDUE for calibration "
+                    f"(due {s.get('next_due_date', 'unknown')})"
+                )
+                self._send_alert(msg, title="pH Probe Overdue",
+                                 category="reminder", priority="high")
+            elif s["status"] == "due_soon":
+                msg = (
+                    f"pH probe '{s.get('probe_label') or s['probe_id']}' "
+                    f"is due for calibration soon "
+                    f"(due {s.get('next_due_date', 'unknown')})"
+                )
+                self._send_alert(msg, title="pH Calibration Due Soon",
+                                 category="reminder", priority="normal")
 
     # ──────────────────────────────────────────────────────────────
     # Pump helpers
@@ -763,6 +851,145 @@ class MasterServer:
                 "current_phase": current_phase,
                 "timestamp":     datetime.now(timezone.utc).isoformat(),
             })
+
+        # ── Analysis ──────────────────────────────────────────────
+
+        @app.route("/api/stats/by-phase", methods=["GET"])
+        def api_stats_by_phase():
+            rows = self.db.get_stats_by_phase()
+            return jsonify(rows)
+
+        @app.route("/api/phases/<int:phase_id>/readings", methods=["GET"])
+        def api_phase_readings(phase_id: int):
+            sensor   = request.args.get("sensor")
+            bucket   = request.args.get("bucket")
+            limit    = int(request.args.get("limit", 5000))
+            rows = self.db.get_readings_for_phase(phase_id, sensor, bucket, limit)
+            return jsonify(rows)
+
+        @app.route("/api/irrigation/by-phase", methods=["GET"])
+        def api_irrigation_by_phase():
+            rows = self.db.get_irrigation_by_phase()
+            return jsonify(rows)
+
+        # ── Notifications ─────────────────────────────────────────
+
+        @app.route("/api/notifications", methods=["GET"])
+        def api_notifications_list():
+            unread_only = request.args.get("unread") == "1"
+            limit       = int(request.args.get("limit", 50))
+            rows = self.db.get_notifications(unread_only=unread_only, limit=limit)
+            return jsonify(rows)
+
+        @app.route("/api/notifications/unread-count", methods=["GET"])
+        def api_notifications_unread_count():
+            return jsonify({"count": self.db.get_unread_count()})
+
+        @app.route("/api/notifications", methods=["POST"])
+        def api_notifications_create():
+            body = request.get_json() or {}
+            notif = self.db.add_notification(
+                title=body.get("title", "Manual notification"),
+                message=body.get("message", ""),
+                category=body.get("category", "info"),
+                priority=body.get("priority", "normal"),
+                bucket_id=body.get("bucket_id"),
+            )
+            socketio.emit("notification", notif)
+            return jsonify({"status": "ok", **notif})
+
+        @app.route("/api/notifications/<int:nid>/read", methods=["PATCH","POST"])
+        def api_notifications_read(nid: int):
+            self.db.mark_notification_read(nid)
+            return jsonify({"status": "ok"})
+
+        @app.route("/api/notifications/read-all", methods=["POST"])
+        def api_notifications_read_all():
+            count = self.db.mark_all_notifications_read()
+            return jsonify({"status": "ok", "marked": count})
+
+        @app.route("/api/notifications/<int:nid>", methods=["DELETE"])
+        def api_notifications_delete(nid: int):
+            self.db.delete_notification(nid)
+            return jsonify({"status": "ok"})
+
+        # ── pH calibrations ───────────────────────────────────────
+
+        @app.route("/api/ph/calibrations", methods=["GET"])
+        def api_ph_cal_list():
+            probe_id = request.args.get("probe")
+            rows = self.db.get_ph_calibrations(probe_id=probe_id)
+            return jsonify(rows)
+
+        @app.route("/api/ph/calibrations", methods=["POST"])
+        def api_ph_cal_add():
+            body = request.get_json() or {}
+            probe_id = body.get("probe_id")
+            if not probe_id:
+                return jsonify({"error": "probe_id required"}), 400
+            cal = self.db.add_ph_calibration(
+                probe_id=probe_id,
+                probe_label=body.get("probe_label", probe_id),
+                calibrated_by=body.get("calibrated_by", ""),
+                calibration_method=body.get("calibration_method", "2-point"),
+                notes=body.get("notes", ""),
+                next_due_weeks=int(body.get("next_due_weeks", 7)),
+            )
+            self.db.log_event(
+                "calibration",
+                f"pH probe '{probe_id}' calibrated — next due {cal['next_due_date']}"
+            )
+            # Create a reminder notification
+            self.db.add_notification(
+                title="pH Probe Calibrated",
+                message=(
+                    f"Probe '{body.get('probe_label', probe_id)}' calibrated "
+                    f"({body.get('calibration_method','2-point')}). "
+                    f"Next due: {cal['next_due_date']}."
+                ),
+                category="info",
+                priority="low",
+            )
+            return jsonify({"status": "ok", **cal})
+
+        @app.route("/api/ph/calibrations/status", methods=["GET"])
+        def api_ph_cal_status():
+            rows = self.db.get_ph_calibration_status()
+            return jsonify(rows)
+
+        # ── Email config ──────────────────────────────────────────
+
+        @app.route("/api/email/config", methods=["GET"])
+        def api_email_config_get():
+            cfg = self._get_email_cfg()
+            # Never return password in API response
+            safe = {k: v for k, v in cfg.items() if k != "password"}
+            safe["password"] = "***" if cfg.get("password") else ""
+            return jsonify(safe)
+
+        @app.route("/api/email/config", methods=["POST"])
+        def api_email_config_set():
+            body = request.get_json() or {}
+            # Merge with existing (preserve password if not re-supplied)
+            existing = self.db.get_setting("email_config", {}) or {}
+            if body.get("password") in ("", "***", None):
+                body.pop("password", None)
+            merged = {**existing, **body}
+            self.db.set_setting("email_config", merged)
+            return jsonify({"status": "ok"})
+
+        @app.route("/api/email/test", methods=["POST"])
+        def api_email_test():
+            cfg = self._get_email_cfg()
+            if not cfg.get("enabled"):
+                return jsonify({"error": "Email not enabled"}), 400
+            try:
+                self._send_email(
+                    "Test Email", "This is a test from Backyard Trial Dashboard.", cfg
+                )
+                return jsonify({"status": "ok", "message": "Test email sent"})
+            except Exception as e:
+                return jsonify({"error": str(e)}), 500
 
         # ── Misc ───────────────────────────────────────────────────
 

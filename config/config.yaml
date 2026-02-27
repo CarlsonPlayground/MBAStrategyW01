@@ -125,6 +125,19 @@ master:
 
   # ── ntfy.sh push alerts ──────────────────────────────────────
   ntfy_topic: "backyard-bed-trial"   # <-- CHANGE to something unique
+
+  # ── Email notifications ───────────────────────────────────────
+  # Used for high-priority alerts (pH overdue, sensor offline, etc.)
+  # Gmail: enable "App Passwords" in your Google account, use as password.
+  # Can also be configured from the Settings tab in the dashboard.
+  email:
+    enabled: false                     # <-- CHANGE: true to enable
+    smtp_host: "smtp.gmail.com"
+    smtp_port: 587
+    from_email: ""                     # <-- CHANGE: your@gmail.com
+    to_email:   ""                     # <-- CHANGE: recipient@example.com
+    username:   ""                     # <-- CHANGE: your@gmail.com
+    password:   ""                     # <-- CHANGE: your 16-char app password
   # Install the ntfy app, subscribe to this topic → phone alerts for:
   #   - Pi offline, sensor threshold, irrigation deviation, health check
 

@@ -68,6 +68,19 @@ socket.on("pi_status", (data) => {
   if (!data.online) toast(`${BUCKET_LABELS[bid] || bid} Pi appears OFFLINE`, "warning");
 });
 
+socket.on("health_status", (data) => {
+  const badge = document.getElementById("health-badge");
+  if (!badge) return;
+  if (data.ok) {
+    badge.textContent = "● Healthy";
+    badge.className   = "conn-badge conn-live";
+  } else {
+    badge.textContent = `⚠ ${data.issues?.length || 1} issue${data.issues?.length !== 1 ? "s" : ""}`;
+    badge.className   = "conn-badge conn-warn";
+    if (data.issues?.length) toast(data.issues[0], "warning");
+  }
+});
+
 socket.on("pump_event", (data) => {
   const running = data.status === "all_started" || data.status === "running";
   const stopped = data.status === "stopped";
@@ -168,7 +181,10 @@ function updateSensorCard(bucketId, sensorType) {
 
   const cfg     = SENSOR_CFG[sensorType] || { label: sensorType, unit: "", icon: "📡", color: "#6b7280", decimals: 2, hasFill: false, hasPhScale: false };
   const isError = !!reading.error;
-  const value   = isError ? null : parseFloat(reading.value);
+  let value     = isError ? null : parseFloat(reading.value);
+  // Clamp pH to physical range
+  if (!isError && sensorType === "ph" && value !== null)
+    value = Math.max(0, Math.min(14, value));
   const status  = isError ? "error" : getStatus(value, sensorType);
   const trend   = getTrend(state.sparkBufs[bucketId]?.[sensorType] || []);
   const age     = getAge(reading.timestamp);
@@ -187,6 +203,16 @@ function updateSensorCard(bucketId, sensorType) {
       visualEl = `<div class="fill-bar-wrap"><div class="fill-bar-track" style="width:${pct.toFixed(1)}%;--fill-color:${fillColor};--fill-color2:${fillColor}cc"></div></div>`;
     }
   }
+
+  const buf24h    = state.sparkBufs[bucketId]?.[sensorType] || [];
+  const minVal    = buf24h.length ? Math.min(...buf24h) : null;
+  const maxVal    = buf24h.length ? Math.max(...buf24h) : null;
+  const minMaxHtml = (!isError && minVal !== null && maxVal !== null)
+    ? `<div class="card-minmax">
+         <span class="minmax-low">▼ ${minVal.toFixed(cfg.decimals)}</span>
+         <span class="minmax-high">▲ ${maxVal.toFixed(cfg.decimals)} ${cfg.unit}</span>
+       </div>`
+    : "";
 
   const valueDisplay = isError
     ? `<span class="value-number value-error">ERR</span><span class="value-unit">${reading.error?.slice(0,28) || "sensor error"}</span>`
@@ -211,6 +237,7 @@ function updateSensorCard(bucketId, sensorType) {
     <div class="delta-badge" id="delta-${bucketId}-${sensorType}"></div>
     ${visualEl}
     <div class="sparkline-wrap">${spark}</div>
+    ${minMaxHtml}
   `;
 
   // Flash animation on update
@@ -244,7 +271,8 @@ function updateDeltaBadges(sensorType) {
       el.className = "delta-badge";
     } else {
       const sign  = diff > 0 ? "+" : "";
-      el.textContent = `${sign}${diff.toFixed(cfg?.decimals ?? 1)} vs avg`;
+      const unit  = cfg?.unit ?? "";
+      el.textContent = `${sign}${diff.toFixed(cfg?.decimals ?? 1)}${unit} vs avg`;
       el.className   = `delta-badge ${diff > 0 ? "delta-above" : "delta-below"}`;
     }
   });
@@ -254,9 +282,12 @@ function updateDeltaBadges(sensorType) {
 function getStatus(value, sensorType) {
   if (value === null) return "error";
   const a = state.alertSettings;
-  if (sensorType === "co2"          && value > a.co2_high_ppm)              return "alert";
-  if (sensorType === "soil_moisture" && value < a.soil_moisture_low_percent) return "warn";
-  if (sensorType === "temperature"   && value > a.temperature_high_c)        return "alert";
+  if (sensorType === "co2"           && value > a.co2_high_ppm)               return "alert";
+  if (sensorType === "soil_moisture" && value < a.soil_moisture_low_percent)   return "warn";
+  if (sensorType === "soil_moisture" && value > 90)                            return "warn";   // waterlogged
+  if (sensorType === "temperature"   && value > a.temperature_high_c)          return "alert";
+  if (sensorType === "ph"            && (value < 4.5 || value > 8.5))          return "alert";
+  if (sensorType === "ph"            && (value < 5.5 || value > 7.5))          return "warn";
   return "ok";
 }
 
@@ -507,7 +538,7 @@ async function loadEvents() {
 }
 
 // ── Tab navigation ───────────────────────────────────────────────
-const ALL_TABS = ["dashboard", "irrigation", "trial", "charts", "settings", "events"];
+const ALL_TABS = ["dashboard", "irrigation", "trial", "charts", "analysis", "settings", "events"];
 
 function showTab(name) {
   ALL_TABS.forEach(t => {
@@ -520,6 +551,7 @@ function showTab(name) {
   if (name === "charts")     loadChart();
   if (name === "irrigation") initIrrigationTab();
   if (name === "trial")      initTrialTab();
+  if (name === "analysis")   initAnalysisTab();
   if (name === "settings")   loadHealthCheck();
 }
 

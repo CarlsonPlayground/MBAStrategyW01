@@ -17,14 +17,16 @@ let mainChart  = null;
 
 // ── Load chart ───────────────────────────────────────────────────
 async function loadChart() {
-  const sensor = document.getElementById("chart-sensor-select").value;
-  const hours  = parseInt(document.getElementById("chart-hours-select").value);
+  const sensor  = document.getElementById("chart-sensor-select").value;
+  const hours   = parseInt(document.getElementById("chart-hours-select").value);
+  const phaseId = document.getElementById("chart-phase-filter")?.value || "";
 
   setChartLoading(true);
 
   // Fetch all 3 buckets + trial phases in parallel; failures per-bucket are isolated
+  const phaseParam = phaseId ? `&phase_id=${phaseId}` : "";
   const fetches = BUCKET_IDS.map(bid =>
-    fetch(`/api/readings?bucket=${bid}&sensor=${sensor}&hours=${hours}&limit=3000`)
+    fetch(`/api/readings?bucket=${bid}&sensor=${sensor}&hours=${hours}&limit=3000${phaseParam}`)
       .then(r => r.ok ? r.json() : [])
       .catch(() => [])
   );
@@ -187,7 +189,7 @@ async function loadChart() {
   });
 }
 
-// ── Update legend with last values ───────────────────────────────
+// ── Update legend with last values + range ────────────────────────
 function updateLegend(allRows) {
   const sensor  = document.getElementById("chart-sensor-select")?.value;
   const cfg     = SENSOR_CFG[sensor] || { decimals: 2, unit: "" };
@@ -198,11 +200,17 @@ function updateLegend(allRows) {
     const rows   = allRows[i] || [];
     const latest = rows[0];   // rows come newest-first
     const color  = CHART_COLORS[bid].line;
+    const validVals = rows.filter(r => !r.error && r.value != null).map(r => parseFloat(r.value));
     const val    = latest && !latest.error && latest.value != null
       ? `${parseFloat(latest.value).toFixed(cfg.decimals)} ${cfg.unit}`
       : "—";
     const ts = latest?.timestamp
       ? new Date(latest.timestamp).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"})
+      : "";
+    const minV = validVals.length ? Math.min(...validVals).toFixed(cfg.decimals) : null;
+    const maxV = validVals.length ? Math.max(...validVals).toFixed(cfg.decimals) : null;
+    const rangeHtml = (minV !== null && maxV !== null)
+      ? `<span class="legend-range">▼${minV} ▲${maxV}</span>`
       : "";
     return `
       <div class="chart-legend-item" style="--c:${color}">
@@ -210,9 +218,28 @@ function updateLegend(allRows) {
         <span>${BUCKET_LABELS[bid]}</span>
         <span class="legend-val">${val}</span>
         ${ts ? `<span class="legend-ts">${ts}</span>` : ""}
+        ${rangeHtml}
       </div>`;
   }).join("");
 }
+
+// ── Populate phase filter dropdown ────────────────────────────────
+async function populatePhaseFilter() {
+  const sel = document.getElementById("chart-phase-filter");
+  if (!sel) return;
+  try {
+    const phases = await fetch("/api/trial/phases").then(r => r.json());
+    const existing = sel.innerHTML;
+    sel.innerHTML = `<option value="">All phases</option>` +
+      phases.map(p =>
+        `<option value="${p.id}">${p.phase_name}${p.crop_name ? ` (${p.crop_name})` : ""}</option>`
+      ).join("");
+  } catch { /* silent */ }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  populatePhaseFilter();
+});
 
 // ── Chart loading state ───────────────────────────────────────────
 function setChartLoading(on) {

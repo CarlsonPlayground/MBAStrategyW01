@@ -10,6 +10,8 @@ Schema:
   et_weekly          — weekly ET + ETc inputs for irrigation planning
   irrigation_plans   — weekly pulse-irrigation plans
   irrigation_events  — actual irrigation events vs plan (for deviation tracking)
+  notifications      — notification center (alerts, reminders, system messages)
+  ph_calibrations    — pH probe calibration log with due-date tracking
 """
 import json
 import logging
@@ -169,6 +171,45 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_irr_events_plan
                     ON irrigation_events(plan_id, timestamp);
+
+                -- ── Notifications ───────────────────────────────────────────
+                -- Notification center: alerts, reminders, system messages.
+                -- category: alert | reminder | info | warning
+                -- priority: high | normal | low
+                CREATE TABLE IF NOT EXISTS notifications (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp   TEXT NOT NULL,
+                    title       TEXT NOT NULL,
+                    message     TEXT NOT NULL,
+                    category    TEXT NOT NULL DEFAULT 'info'
+                                CHECK(category IN ('alert','reminder','info','warning')),
+                    priority    TEXT NOT NULL DEFAULT 'normal'
+                                CHECK(priority IN ('high','normal','low')),
+                    read        INTEGER DEFAULT 0,
+                    sent_email  INTEGER DEFAULT 0,
+                    bucket_id   TEXT,
+                    phase_id    INTEGER
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_notifications_read
+                    ON notifications(read, timestamp);
+
+                -- ── pH probe calibrations ───────────────────────────────────
+                -- Log when each probe was calibrated; track next-due date.
+                CREATE TABLE IF NOT EXISTS ph_calibrations (
+                    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp           TEXT NOT NULL,
+                    probe_id            TEXT NOT NULL,   -- e.g. 'bucket1_inlet'
+                    probe_label         TEXT,            -- friendly name
+                    calibrated_by       TEXT,
+                    calibration_method  TEXT DEFAULT '2-point',
+                    notes               TEXT,
+                    next_due_weeks      INTEGER DEFAULT 7,
+                    next_due_date       TEXT             -- ISO date, computed on insert
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_ph_cal_probe
+                    ON ph_calibrations(probe_id, timestamp);
             """)
         logger.info(f"Database ready at {self._path}")
 
@@ -786,3 +827,255 @@ class Database:
             "status": plan["status"],
             "daily": daily,
         }
+
+    # ──────────────────────────────────────────────────────────────
+    # Analysis: phase stats + phase readings + irrigation by phase
+    # ──────────────────────────────────────────────────────────────
+
+    def get_stats_by_phase(self) -> list[dict]:
+        """
+        Return mean ± stdev per sensor_type per phase.
+        SQLite lacks STDDEV(), approximated as SQRT(AVG(v²) - AVG(v)²).
+        """
+        with self._conn() as conn:
+            rows = conn.execute("""
+                SELECT
+                    tp.id               AS phase_id,
+                    tp.phase_name,
+                    tp.phase_type,
+                    tp.crop_name,
+                    tp.start_time,
+                    tp.end_time,
+                    r.sensor_type,
+                    COUNT(r.value)      AS n,
+                    AVG(r.value)        AS mean,
+                    MIN(r.value)        AS min_val,
+                    MAX(r.value)        AS max_val,
+                    SQRT(MAX(0, AVG(r.value * r.value) - AVG(r.value) * AVG(r.value)))
+                                        AS stdev,
+                    r.unit
+                FROM readings r
+                JOIN trial_phases tp ON tp.id = r.phase_id
+                WHERE r.error IS NULL
+                GROUP BY tp.id, r.sensor_type
+                ORDER BY tp.start_time ASC, r.sensor_type ASC
+            """).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_readings_for_phase(
+        self,
+        phase_id: int,
+        sensor_type: Optional[str] = None,
+        bucket_id: Optional[str] = None,
+        limit: int = 5000,
+    ) -> list[dict]:
+        """
+        Return readings for a phase with hours_into_phase computed.
+        Useful for the phase-comparison overlay chart.
+        """
+        query = """
+            SELECT
+                r.*,
+                ((julianday(r.timestamp) - julianday(tp.start_time)) * 24.0)
+                    AS hours_into_phase
+            FROM readings r
+            JOIN trial_phases tp ON tp.id = r.phase_id
+            WHERE r.phase_id = ? AND r.error IS NULL
+        """
+        params: list = [phase_id]
+        if sensor_type:
+            query += " AND r.sensor_type = ?"
+            params.append(sensor_type)
+        if bucket_id:
+            query += " AND r.bucket_id = ?"
+            params.append(bucket_id)
+        query += " ORDER BY r.timestamp ASC LIMIT ?"
+        params.append(limit)
+        with self._conn() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_irrigation_by_phase(self) -> list[dict]:
+        """
+        Aggregate irrigation events grouped by trial phase.
+        Returns planned vs actual totals per phase.
+        """
+        with self._conn() as conn:
+            rows = conn.execute("""
+                SELECT
+                    tp.id               AS phase_id,
+                    tp.phase_name,
+                    tp.phase_type,
+                    tp.crop_name,
+                    tp.start_time,
+                    tp.end_time,
+                    COUNT(CASE WHEN ie.event_type='actual' THEN 1 END)
+                                        AS actual_count,
+                    SUM(CASE WHEN ie.event_type='actual'
+                        THEN COALESCE(ie.actual_inches,0) ELSE 0 END)
+                                        AS total_actual_inches,
+                    SUM(CASE WHEN ie.event_type='planned'
+                        THEN COALESCE(ie.planned_inches,0) ELSE 0 END)
+                                        AS total_planned_inches,
+                    AVG(CASE WHEN ie.event_type='actual' AND ie.deviation_pct IS NOT NULL
+                        THEN ie.deviation_pct END)
+                                        AS avg_deviation_pct
+                FROM irrigation_events ie
+                JOIN trial_phases tp ON tp.id = ie.phase_id
+                GROUP BY tp.id
+                ORDER BY tp.start_time ASC
+            """).fetchall()
+        return [dict(r) for r in rows]
+
+    # ──────────────────────────────────────────────────────────────
+    # Notifications
+    # ──────────────────────────────────────────────────────────────
+
+    def add_notification(
+        self,
+        title: str,
+        message: str,
+        category: str = "info",
+        priority: str = "normal",
+        bucket_id: Optional[str] = None,
+        phase_id: Optional[int] = None,
+        send_email: bool = False,
+    ) -> dict:
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._conn() as conn:
+            conn.execute(
+                """INSERT INTO notifications
+                   (timestamp,title,message,category,priority,read,sent_email,
+                    bucket_id,phase_id)
+                   VALUES (?,?,?,?,?,0,?,?,?)""",
+                (ts, title, message, category, priority,
+                 1 if send_email else 0, bucket_id, phase_id),
+            )
+            row_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        return {
+            "id": row_id,
+            "timestamp": ts,
+            "title": title,
+            "message": message,
+            "category": category,
+            "priority": priority,
+        }
+
+    def get_notifications(
+        self,
+        unread_only: bool = False,
+        limit: int = 50,
+    ) -> list[dict]:
+        query = "SELECT * FROM notifications"
+        params: list = []
+        if unread_only:
+            query += " WHERE read = 0"
+        query += " ORDER BY timestamp DESC LIMIT ?"
+        params.append(limit)
+        with self._conn() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_unread_count(self) -> int:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM notifications WHERE read=0"
+            ).fetchone()
+        return row["n"] if row else 0
+
+    def mark_notification_read(self, notification_id: int) -> bool:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE notifications SET read=1 WHERE id=?", (notification_id,)
+            )
+        return True
+
+    def mark_all_notifications_read(self) -> int:
+        with self._conn() as conn:
+            conn.execute("UPDATE notifications SET read=1 WHERE read=0")
+            row = conn.execute("SELECT changes()").fetchone()
+        return row[0] if row else 0
+
+    def delete_notification(self, notification_id: int) -> bool:
+        with self._conn() as conn:
+            conn.execute("DELETE FROM notifications WHERE id=?", (notification_id,))
+        return True
+
+    # ──────────────────────────────────────────────────────────────
+    # pH probe calibrations
+    # ──────────────────────────────────────────────────────────────
+
+    def add_ph_calibration(
+        self,
+        probe_id: str,
+        probe_label: str = "",
+        calibrated_by: str = "",
+        calibration_method: str = "2-point",
+        notes: str = "",
+        next_due_weeks: int = 7,
+    ) -> dict:
+        from datetime import timedelta
+        ts = datetime.now(timezone.utc)
+        next_due = (ts + timedelta(weeks=next_due_weeks)).date().isoformat()
+        ts_str = ts.isoformat()
+        with self._conn() as conn:
+            conn.execute(
+                """INSERT INTO ph_calibrations
+                   (timestamp,probe_id,probe_label,calibrated_by,
+                    calibration_method,notes,next_due_weeks,next_due_date)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (ts_str, probe_id, probe_label, calibrated_by,
+                 calibration_method, notes, next_due_weeks, next_due),
+            )
+            row_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        return {
+            "id": row_id,
+            "probe_id": probe_id,
+            "timestamp": ts_str,
+            "next_due_date": next_due,
+            "next_due_weeks": next_due_weeks,
+        }
+
+    def get_ph_calibrations(
+        self, probe_id: Optional[str] = None, limit: int = 50
+    ) -> list[dict]:
+        query = "SELECT * FROM ph_calibrations"
+        params: list = []
+        if probe_id:
+            query += " WHERE probe_id=?"
+            params.append(probe_id)
+        query += " ORDER BY timestamp DESC LIMIT ?"
+        params.append(limit)
+        with self._conn() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_ph_calibration_status(self) -> list[dict]:
+        """
+        Return the most recent calibration per probe_id with status:
+        ok / due_soon (within 1 week) / overdue.
+        """
+        with self._conn() as conn:
+            rows = conn.execute("""
+                SELECT pc.*,
+                    julianday(pc.next_due_date) - julianday('now') AS days_remaining
+                FROM ph_calibrations pc
+                INNER JOIN (
+                    SELECT probe_id, MAX(timestamp) AS latest
+                    FROM ph_calibrations
+                    GROUP BY probe_id
+                ) lc ON lc.probe_id = pc.probe_id AND lc.latest = pc.timestamp
+                ORDER BY pc.probe_id
+            """).fetchall()
+        result = []
+        for r in rows:
+            d = dict(r)
+            days = d.get("days_remaining") or 0
+            if days < 0:
+                d["status"] = "overdue"
+            elif days <= 7:
+                d["status"] = "due_soon"
+            else:
+                d["status"] = "ok"
+            result.append(d)
+        return result
